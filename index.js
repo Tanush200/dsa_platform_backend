@@ -41,9 +41,15 @@ if (missing.length > 0) {
 
 const io = new Server(server, {
   cors: {
-    origin: process.env.NODE_ENV === 'production'
-      ? allowedOrigins
-      : '*',
+    origin: (origin, callback) => {
+      if (!origin) return callback(null, true);
+      if (process.env.NODE_ENV === 'production') {
+        const isLocalhost = /^http:\/\/(localhost|127\.0\.0\.1|10\.\d+\.\d+\.\d+)(:\d+)?$/.test(origin);
+        if (allowedOrigins.includes(origin) || isLocalhost) return callback(null, true);
+        return callback(new Error('Not allowed by CORS'));
+      }
+      return callback(null, true);
+    },
     credentials: true
   },
   pingInterval: 10000,
@@ -135,7 +141,8 @@ app.use(
       if (!origin) return callback(null, true);
 
       if (process.env.NODE_ENV === "production") {
-        if (allowedOrigins.includes(origin)) {
+        const isLocalhost = /^http:\/\/(localhost|127\.0\.0\.1|10\.\d+\.\d+\.\d+)(:\d+)?$/.test(origin);
+        if (allowedOrigins.includes(origin) || isLocalhost) {
           callback(null, true);
         } else {
           logger.warn({ origin }, "CORS REJECTED: Unauthorized origin attempt");

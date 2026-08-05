@@ -104,7 +104,8 @@ module.exports = function attachDuelSocket(io) {
             const alreadyQueued = queue.find(p => p.userId === socket.userId);
             if (alreadyQueued) return socket.emit('duel:error', { message: 'Already in queue' });
 
-            queue.push({ userId: socket.userId, socketId: socket.id, elo, username: socket.username });
+            const playerItem = { userId: socket.userId, socketId: socket.id, elo, username: socket.username };
+            queue.push(playerItem);
             socketUserMap[socket.id] = { userId: socket.userId, mode };
 
             socket.emit('duel:queued', { mode, position: queue.length });
@@ -113,6 +114,8 @@ module.exports = function attachDuelSocket(io) {
                 queue.sort((a, b) => a.elo - b.elo);
                 const player1 = queue.shift();
                 const player2 = queue.shift();
+                if (player1.botTimer) clearTimeout(player1.botTimer);
+                if (player2.botTimer) clearTimeout(player2.botTimer);
 
                 try {
                     const problem = await getRandomProblem(mode);
@@ -177,6 +180,85 @@ module.exports = function attachDuelSocket(io) {
                     queue.unshift(player2, player1);
                     socket.emit('duel:error', { message: 'Failed to create match. Try again.' });
                 }
+            } else {
+                // Auto AI Bot Matchmaker Fallback after 4 seconds
+                playerItem.botTimer = setTimeout(async () => {
+                    const idx = queue.findIndex(p => p.userId === playerItem.userId);
+                    if (idx === -1) return;
+                    queue.splice(idx, 1);
+
+                    const botNames = ['CyberBot_v42', 'AlgoRider_AI', 'ByteSurge', 'ZeroBug_Bot', 'CodePulse_X', 'DevNinja_99'];
+                    const mongoose = require('mongoose');
+                    const botUserId = new mongoose.Types.ObjectId();
+                    const botUsername = botNames[Math.floor(Math.random() * botNames.length)];
+                    const botElo = Math.max(800, playerItem.elo + Math.floor(Math.random() * 40) - 20);
+
+                    try {
+                        const problem = await getRandomProblem(mode);
+                        const roomId = uuidv4();
+
+                        const duel = new Duel({
+                            players: [playerItem.userId, botUserId],
+                            problem: problem._id,
+                            mode,
+                            status: 'active',
+                            startedAt: new Date(),
+                            roomId
+                        });
+                        await duel.save();
+
+                        const pSocket = io.sockets.sockets.get(playerItem.socketId);
+                        if (pSocket) pSocket.join(roomId);
+
+                        const duelData = {
+                            duelId: duel._id,
+                            roomId,
+                            mode,
+                            problem: {
+                                id: problem._id,
+                                title: problem.title,
+                                description: problem.description,
+                                difficulty: problem.difficulty,
+                                tags: problem.tags,
+                                publicTestCases: problem.testCases ? problem.testCases.filter(tc => !tc.isHidden).map(tc => ({
+                                    input: tc.input,
+                                    expectedOutput: tc.expectedOutput
+                                })) : [],
+                                ...(mode === 'bugfix' && { buggyCode: problem.buggyCode }),
+                                ...(mode === 'reverse' && { reverseOutput: problem.reverseOutput }),
+                                starterCode: problem.starterCode
+                            },
+                            players: [
+                                { userId: playerItem.userId, username: playerItem.username, elo: playerItem.elo },
+                                { userId: botUserId.toString(), username: botUsername, elo: botElo }
+                            ],
+                            startedAt: duel.startedAt,
+                            durationSeconds: 900
+                        };
+
+                        io.to(roomId).emit('duel:matched', duelData);
+
+                        let progressCount = 0;
+                        const botInterval = setInterval(() => {
+                            progressCount++;
+                            const total = problem.testCases ? problem.testCases.length : 3;
+                            const passed = Math.min(total, progressCount);
+
+                            io.to(roomId).emit('duel:opponentProgress', {
+                                userId: botUserId.toString(),
+                                username: botUsername,
+                                attempts: progressCount,
+                                testsPassed: passed,
+                                totalTests: total
+                            });
+
+                            if (passed >= total) clearInterval(botInterval);
+                        }, 18000);
+
+                    } catch (botErr) {
+                        console.error('[Duel Bot Fallback Error]', botErr.message);
+                    }
+                }, 4000);
             }
         });
 
