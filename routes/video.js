@@ -2,10 +2,10 @@ const express = require('express');
 const router = express.Router();
 const multer = require('multer');
 const { auth, admin } = require('../middleware/auth');
-const s3Service = require('../services/s3Service');
+const r2Service = require('../services/r2Service');
 const logger = require('../utils/logger');
 
-// Store chunks in memory for relaying to S3
+// Store chunks in memory for relaying to Cloudflare R2
 const storage = multer.memoryStorage();
 const upload = multer({ storage });
 
@@ -20,12 +20,13 @@ router.post('/init', auth, admin, async (req, res) => {
       return res.status(400).json({ message: 'fileName and fileType are required' });
     }
 
-    const fileKey = `briefings/${Date.now()}-${fileName}`;
-    const uploadId = await s3Service.initializeMultipartUpload(fileKey, fileType);
+    const safeFileName = String(fileName).replace(/[/\\]/g, '_');
+    const fileKey = `briefings/${Date.now()}-${safeFileName}`;
+    const uploadId = await r2Service.initializeMultipartUpload(fileKey, fileType);
 
     res.json({ uploadId, fileKey });
   } catch (err) {
-    logger.error(err, 'Failed to initialize multipart upload');
+    logger.error(err, 'Failed to initialize R2 multipart upload');
     res.status(500).json({ message: 'Internal Server Error' });
   }
 });
@@ -37,13 +38,15 @@ router.post('/init', auth, admin, async (req, res) => {
 router.post('/chunk', auth, admin, upload.single('chunk'), async (req, res) => {
   try {
     const { uploadId, fileKey, partNumber } = req.body;
-    const body = req.file.buffer;
+    if (!req.file || !uploadId || !fileKey || !partNumber) {
+      return res.status(400).json({ message: 'chunk, uploadId, fileKey, and partNumber are required' });
+    }
 
-    const eTag = await s3Service.uploadPart(fileKey, uploadId, parseInt(partNumber), body);
+    const eTag = await r2Service.uploadPart(fileKey, uploadId, parseInt(partNumber, 10), req.file.buffer);
 
     res.json({ eTag });
   } catch (err) {
-    logger.error(err, 'Failed to upload part');
+    logger.error(err, 'Failed to upload R2 part');
     res.status(500).json({ message: 'Internal Server Error' });
   }
 });
@@ -59,11 +62,29 @@ router.post('/complete', auth, admin, async (req, res) => {
       return res.status(400).json({ message: 'uploadId, fileKey, and parts are required' });
     }
 
-    const videoUrl = await s3Service.completeMultipartUpload(fileKey, uploadId, parts);
+    const videoUrl = await r2Service.completeMultipartUpload(fileKey, uploadId, parts);
 
     res.json({ message: 'Upload complete', videoUrl });
   } catch (err) {
-    logger.error(err, 'Failed to complete multipart upload');
+    logger.error(err, 'Failed to complete R2 multipart upload');
+    res.status(500).json({ message: 'Internal Server Error' });
+  }
+});
+
+/**
+ * Abort an incomplete Multipart Upload
+ */
+router.post('/abort', auth, admin, async (req, res) => {
+  try {
+    const { uploadId, fileKey } = req.body;
+    if (!uploadId || !fileKey) {
+      return res.status(400).json({ message: 'uploadId and fileKey are required' });
+    }
+
+    await r2Service.abortMultipartUpload(fileKey, uploadId);
+    res.json({ message: 'Multipart upload aborted' });
+  } catch (err) {
+    logger.error(err, 'Failed to abort R2 multipart upload');
     res.status(500).json({ message: 'Internal Server Error' });
   }
 });
@@ -73,10 +94,10 @@ router.post('/complete', auth, admin, async (req, res) => {
  */
 router.get('/url/:key', auth, async (req, res) => {
   try {
-    const url = await s3Service.getPresignedUrl(req.params.key);
+    const url = await r2Service.getPresignedUrl(decodeURIComponent(req.params.key));
     res.json({ url });
   } catch (err) {
-    logger.error(err, 'Failed to get signed URL');
+    logger.error(err, 'Failed to get R2 signed URL');
     res.status(500).json({ message: 'Internal Server Error' });
   }
 });

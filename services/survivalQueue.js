@@ -1,56 +1,94 @@
-const { Queue } = require('bullmq');
-const Redis = require('ioredis');
+const activeTimers = new Map();
 
-const connection = new Redis(process.env.REDIS_URL || 'redis://localhost:6379', {
-    maxRetriesPerRequest: null,
-});
+function scheduleTimer(jobId, fn, delay) {
+  if (activeTimers.has(jobId)) {
+    clearTimeout(activeTimers.get(jobId));
+  }
+  const handle = setTimeout(async () => {
+    activeTimers.delete(jobId);
+    try {
+      await fn();
+    } catch (err) {
+      console.error(`[Survival Queue] Timer ${jobId} failed:`, err);
+    }
+  }, delay);
+  activeTimers.set(jobId, handle);
+}
 
-const survivalQueue = new Queue('survivalQueue', { connection });
+async function runWithRetry(fn, attempts = 3, baseDelay = 1000) {
+  for (let i = 0; i < attempts; i++) {
+    try {
+      return await fn();
+    } catch (err) {
+      if (i === attempts - 1) throw err;
+      await new Promise((r) => setTimeout(r, baseDelay * Math.pow(2, i)));
+    }
+  }
+}
 
 async function addQuestionTimer(roomId, userId, qIndex, delay) {
-    await survivalQueue.add(
-        'questionTimeout',
-        { roomId, userId, qIndex },
-        { delay, jobId: `q-${roomId}-${userId}-${qIndex}` }
-    )
+  const jobId = `q-${roomId}-${userId}-${qIndex}`;
+  scheduleTimer(
+    jobId,
+    async () => {
+      const { handleQuestionTimeout } = require('../workers/survivalWorker');
+      await handleQuestionTimeout({ roomId, userId, qIndex });
+    },
+    delay
+  );
 }
 
 async function addGlobalTimer(roomId, delay) {
-    await survivalQueue.add(
-        'globalTimeout',
-        { roomId },
-        { delay, jobId: `global-${roomId}` }
-    );
+  const jobId = `global-${roomId}`;
+  scheduleTimer(
+    jobId,
+    async () => {
+      const { handleGlobalTimeout } = require('../workers/survivalWorker');
+      await handleGlobalTimeout({ roomId });
+    },
+    delay
+  );
 }
 
 async function addEndMatchJob(data) {
-    await survivalQueue.add('saveMatchResult', data, {
-        attempts: 3,
-        backoff: { type: 'exponential', delay: 1000 }
-    });
+  setImmediate(async () => {
+    try {
+      const { saveMatchResult } = require('../workers/survivalWorker');
+      await runWithRetry(() => saveMatchResult(data), 3, 1000);
+    } catch (err) {
+      console.error('[Survival Queue] Save Match failed after retries:', err);
+    }
+  });
 }
 
 async function addBotTurn(roomId, botId, delay) {
-    await survivalQueue.add(
-        'botTurn',
-        { roomId, userId: botId },
-        { delay, jobId: `bot-${roomId}-${botId}-${Date.now()}` }
-    );
+  const jobId = `bot-${roomId}-${botId}-${Date.now()}`;
+  scheduleTimer(
+    jobId,
+    async () => {
+      const { handleBotTurn } = require('../workers/survivalWorker');
+      await handleBotTurn({ roomId, userId: botId });
+    },
+    delay
+  );
 }
 
 async function addAbandonmentTimer(roomId, userId, delay) {
-    await survivalQueue.add(
-        'abandonmentTimeout',
-        { roomId, userId },
-        { delay, jobId: `abandon-${roomId}-${userId}` }
-    );
+  const jobId = `abandon-${roomId}-${userId}`;
+  scheduleTimer(
+    jobId,
+    async () => {
+      const { handleAbandonmentTimeout } = require('../workers/survivalWorker');
+      await handleAbandonmentTimeout({ roomId, userId });
+    },
+    delay
+  );
 }
 
-module.exports = { 
-    addQuestionTimer, 
-    addGlobalTimer, 
-    addEndMatchJob,
-    addBotTurn,
-    addAbandonmentTimer,
-    survivalQueue 
-};
+module.exports = {
+  addQuestionTimer,
+  addGlobalTimer,
+  addEndMatchJob,
+  addBotTurn,
+  addAbandonmentTimer,
+};

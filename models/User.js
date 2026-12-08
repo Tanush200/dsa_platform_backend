@@ -128,6 +128,34 @@ const UserSchema = new mongoose.Schema({
   lastClanCreatedAt: {
     type: Date,
     default: null
+  },
+  fullName: {
+    type: String,
+    default: ''
+  },
+  age: {
+    type: Number,
+    default: null
+  },
+  onboardingCompleted: {
+    type: Boolean,
+    default: false
+  },
+  tokens: {
+    type: Number,
+    default: 0
+  },
+  loginBonusClaimed: {
+    type: Boolean,
+    default: false
+  },
+  bannedNextSessionKey: {
+    type: String,
+    default: null
+  },
+  cheatStrikes: {
+    type: Number,
+    default: 0
   }
 }, { timestamps: true });
 

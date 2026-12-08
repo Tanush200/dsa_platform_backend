@@ -7,8 +7,6 @@ const { rateLimit } = require('express-rate-limit');
 const cookieParser = require('cookie-parser');
 const http = require('http');
 const { Server } = require('socket.io');
-const { createAdapter } = require('@socket.io/redis-adapter');
-const Redis = require('ioredis');
 const compression = require('compression');
 const pinoHttp = require('pino-http');
 const logger = require('./utils/logger');
@@ -30,7 +28,7 @@ const allowedOrigins = process.env.CORS_ORIGINS
 logger.info({ allowedOrigins }, "CORS configuration initialized");
 
 
-const requiredEnv = ['JWT_SECRET', 'MONGODB_URI', 'REDIS_URL'];
+const requiredEnv = ['JWT_SECRET', 'MONGODB_URI'];
 const missing = requiredEnv.filter(k => !process.env[k]);
 if (missing.length > 0) {
   logger.fatal(`FATAL: Missing critical environment variables: ${missing.join(', ')}. Server induction aborted.`);
@@ -191,6 +189,8 @@ app.use('/api/referral', noCache, require('./routes/referral'));
 app.use('/api/clan', require('./routes/clan'));
 app.use('/api/quests', require('./routes/questRoutes'));
 app.use('/api/video', require('./routes/video'));
+app.use('/api/quiz', noCache, require('./routes/quiz'));
+app.use('/api/wallet', noCache, require('./routes/wallet'));
 
 
 
@@ -209,22 +209,7 @@ app.all('/*path', (req, res) => {
 app.use(errorHandler);
 
 
-try {
-  const pubClient = new Redis(process.env.REDIS_URL || "redis://localhost:6379", {
-    maxRetriesPerRequest: null,
-    retryStrategy: (times) => Math.min(times * 50, 2000)
-  });
-  const subClient = pubClient.duplicate();
-
-  io.adapter(createAdapter(pubClient, subClient));
-
-  pubClient.on("error", (err) => logger.error(`Redis Pub Error: ${err.message}`));
-  subClient.on("error", (err) => logger.error(`Redis Sub Error: ${err.message}`));
-
-  logger.info("Redis Connection Initialized");
-} catch (err) {
-  logger.error(err, "CRITICAL: Failed to initialize Redis adapter. Survival mode will be disabled.");
-}
+logger.info('Socket.IO initialized with in-memory adapter (Redis disabled)');
 
 
 const attachDuelSocket = require('./sockets/duelSocket');
@@ -243,6 +228,7 @@ require('./workers/survivalWorker');
 require('./workers/friendlyWorker');
 require('./workers/clanResetWorker');
 require('./workers/questWorker');
+require('./workers/quizWorker');
 
 
 mongoose.connect(process.env.MONGODB_URI, {
