@@ -20,10 +20,24 @@ const server = http.createServer(app);
 
 app.set('trust proxy', 1);
 
-const baseOrigins = ["https://dsa-platform-frontend-nu.vercel.app", "https://elix.it.com", "https://www.elix.it.com"];
+const baseOrigins = [
+  "https://dsa-platform-frontend-jlafv07cb-tanush200s-projects.vercel.app",
+  "https://dsa-platform-frontend-nu.vercel.app",
+  "https://elix.it.com",
+  "https://www.elix.it.com"
+];
 const allowedOrigins = process.env.CORS_ORIGINS
-  ? [...new Set([...process.env.CORS_ORIGINS.split(',').map(o => o.trim()), ...baseOrigins])]
+  ? [...new Set([...process.env.CORS_ORIGINS.split(',').map(o => o.trim().replace(/\/+$/, '')), ...baseOrigins])]
   : baseOrigins;
+
+const isAllowedOrigin = (origin) => {
+  if (!origin) return true;
+  if (process.env.NODE_ENV !== 'production') return true;
+  const normalized = origin.replace(/\/+$/, '');
+  const isLocalhost = /^http:\/\/(localhost|127\.0\.0\.1|10\.\d+\.\d+\.\d+)(:\d+)?$/.test(normalized);
+  const isVercelPreview = /^https:\/\/dsa-platform-frontend-[a-z0-9-]+-tanush200s-projects\.vercel\.app$/.test(normalized);
+  return allowedOrigins.includes(normalized) || isVercelPreview || isLocalhost;
+};
 
 logger.info({ allowedOrigins }, "CORS configuration initialized");
 
@@ -40,13 +54,8 @@ if (missing.length > 0) {
 const io = new Server(server, {
   cors: {
     origin: (origin, callback) => {
-      if (!origin) return callback(null, true);
-      if (process.env.NODE_ENV === 'production') {
-        const isLocalhost = /^http:\/\/(localhost|127\.0\.0\.1|10\.\d+\.\d+\.\d+)(:\d+)?$/.test(origin);
-        if (allowedOrigins.includes(origin) || isLocalhost) return callback(null, true);
-        return callback(new Error('Not allowed by CORS'));
-      }
-      return callback(null, true);
+      if (isAllowedOrigin(origin)) return callback(null, true);
+      return callback(new Error('Not allowed by CORS'));
     },
     credentials: true
   },
@@ -136,18 +145,11 @@ app.use('/api/auth', authLimiter);
 app.use(
   cors({
     origin: function (origin, callback) {
-      if (!origin) return callback(null, true);
-
-      if (process.env.NODE_ENV === "production") {
-        const isLocalhost = /^http:\/\/(localhost|127\.0\.0\.1|10\.\d+\.\d+\.\d+)(:\d+)?$/.test(origin);
-        if (allowedOrigins.includes(origin) || isLocalhost) {
-          callback(null, true);
-        } else {
-          logger.warn({ origin }, "CORS REJECTED: Unauthorized origin attempt");
-          callback(new Error(`CORS policy: This origin '${origin}' is not allowed.`));
-        }
-      } else {
+      if (isAllowedOrigin(origin)) {
         callback(null, true);
+      } else {
+        logger.warn({ origin }, "CORS REJECTED: Unauthorized origin attempt");
+        callback(new Error(`CORS policy: This origin '${origin}' is not allowed.`));
       }
     },
     credentials: true,

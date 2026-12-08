@@ -202,7 +202,7 @@ router.get('/checkout/:orderId', async (req, res) => {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Elix Arena — Token Top-Up</title>
+  <title>Peak — Token Top-Up</title>
   <script src="https://checkout.razorpay.com/v1/checkout.js"></script>
   <style>
     body {
@@ -228,7 +228,7 @@ router.get('/checkout/:orderId', async (req, res) => {
 </head>
 <body>
   <div class="card">
-    <span class="badge">ELIX ARENA WALLET</span>
+    <span class="badge">PEAK WALLET</span>
     <h1>+${tx.amount} Tokens</h1>
     <p>Total Payable: ₹${tx.amountInr} INR</p>
     <button id="payBtn">Pay ₹${tx.amountInr} with Razorpay</button>
@@ -240,7 +240,7 @@ router.get('/checkout/:orderId', async (req, res) => {
         key: ${JSON.stringify(keyId)},
         amount: ${amountPaise},
         currency: "INR",
-        name: "Elix Arena",
+        name: "Peak",
         description: ${JSON.stringify(`${tx.amount} Quiz Tokens`)},
         order_id: ${JSON.stringify(orderId)},
         prefill: {

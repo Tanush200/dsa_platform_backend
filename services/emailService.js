@@ -11,17 +11,17 @@ exports.sendVerificationEmail = async (email, token, username) => {
         const verifyUrl = `${process.env.FRONTEND_URL}/verify-email/${token}`;
         
         await resend.emails.send({
-            from: 'Elix Arena <hello@elix.it.com>',
+            from: 'Peak <hello@elix.it.com>',
             to: email,
-            subject: 'Verify your Elix Arena Account',
+            subject: 'Verify your Peak Account',
             text: `Hello ${username}, please verify your account using this link: ${verifyUrl}`,
             html: `
                 <p>Hello ${username},</p>
-                <p>Thank you for joining Elix Arena. Please click the link below to verify your email address and activate your account:</p>
+                <p>Thank you for joining Peak. Please click the link below to verify your email address and activate your account:</p>
                 <p><a href="${verifyUrl}">${verifyUrl}</a></p>
                 <br />
                 <p>If you did not sign up for this account, please ignore this email.</p>
-                <p>Best regards,<br />The Elix Team</p>
+                <p>Best regards,<br />The Peak Team</p>
             `
         });
         
@@ -38,9 +38,9 @@ exports.sendVerificationEmail = async (email, token, username) => {
 exports.sendMigrationEmail = async (email, tempPassword, username) => {
     try {
         await resend.emails.send({
-            from: 'Elix Arena <hello@elix.it.com>',
+            from: 'Peak <hello@elix.it.com>',
             to: email,
-            subject: 'Account Migration - Elix Arena',
+            subject: 'Account Migration - Peak',
             text: `Hello ${username}, your account has been migrated. Use temporary password: ${tempPassword}`,
             html: `
                 <p>Hello ${username},</p>
@@ -66,9 +66,9 @@ exports.sendPasswordResetEmail = async (email, token, username) => {
         const resetUrl = `${process.env.FRONTEND_URL}/reset-password/${token}`;
         
         await resend.emails.send({
-            from: 'Elix Arena <hello@elix.it.com>',
+            from: 'Peak <hello@elix.it.com>',
             to: email,
-            subject: 'Reset your Elix Arena Password',
+            subject: 'Reset your Peak Password',
             text: `Use this link to reset your password: ${resetUrl}`,
             html: `
                 <p>Hello ${username},</p>
