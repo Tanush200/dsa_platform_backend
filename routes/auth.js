@@ -23,67 +23,122 @@ const ADMIN_EMAILS = new Set(
 
 const isAdminEmail = (email) => Boolean(email && ADMIN_EMAILS.has(String(email).trim().toLowerCase()));
 
+const formatAuthUser = (user) => ({
+  id: user._id,
+  username: user.username,
+  email: user.email,
+  isVerified: user.isVerified,
+  fullName: user.fullName || '',
+  age: user.age || null,
+  onboardingCompleted: Boolean(user.onboardingCompleted),
+  tokens: user.tokens ?? 0,
+  role: user.role,
+  bannedNextSessionKey: user.bannedNextSessionKey || null
+});
+
+async function buildUniqueUsername(preferred, email) {
+  const raw = (preferred || (email ? email.split('@')[0] : 'player'))
+    .trim()
+    .replace(/\s+/g, '_')
+    .replace(/[^a-zA-Z0-9_.-]/g, '') || 'player';
+  let candidate = raw;
+  let counter = 1;
+  while (await User.findOne({ username: candidate })) {
+    candidate = `${raw}_${Math.floor(1000 + Math.random() * 9000)}`;
+    counter++;
+    if (counter > 8) break;
+  }
+  return candidate;
+}
+
 router.use(noCache);
 
 /**
- * Custom Registration (Resend Powered)
+ * Simple Email + Password Registration
  */
 router.post('/register', async (req, res) => {
   try {
-    const { username, email, password } = req.body;
+    const { username, email, password, referralCode } = req.body;
+    const normalizedEmail = String(email || '').trim().toLowerCase();
 
-    if (!username || !email || !password) {
-      return res.status(400).json({ message: 'All fields are required for induction.' });
+    if (!normalizedEmail || !password) {
+      return res.status(400).json({ message: 'Email and password are required.' });
+    }
+    if (String(password).length < 6) {
+      return res.status(400).json({ message: 'Password must be at least 6 characters.' });
     }
 
-    let existing = await User.findOne({ $or: [{ email }, { username }] });
-    if (existing) {
-      return res.status(400).json({ message: 'Identity conflict: Email or Codename already in use.' });
+    const existingEmail = await User.findOne({ email: normalizedEmail });
+    if (existingEmail) {
+      return res.status(400).json({ message: 'Account already exists with this email. Please sign in.' });
     }
 
-    const verificationToken = crypto.randomBytes(32).toString('hex');
+    const trimmedUsername = username ? String(username).trim() : '';
+    if (trimmedUsername) {
+      const existingName = await User.findOne({ username: trimmedUsername });
+      if (existingName) {
+        return res.status(400).json({ message: 'Username already in use. Choose another or leave blank.' });
+      }
+    }
 
-    const normalizedEmail = String(email).trim().toLowerCase();
+    const finalUsername = trimmedUsername || await buildUniqueUsername('', normalizedEmail);
     const adminUser = isAdminEmail(normalizedEmail);
 
     const user = new User({
-      username,
+      username: finalUsername,
       email: normalizedEmail,
       password,
-      verificationToken: adminUser ? null : verificationToken,
-      isVerified: adminUser,
-      role: adminUser ? 'admin' : 'student'
+      verificationToken: null,
+      isVerified: true,
+      role: adminUser ? 'admin' : 'student',
+      tokens: 50,
+      loginBonusClaimed: true
     });
 
     await user.save();
 
-    if (!adminUser) {
-      await sendVerificationEmail(normalizedEmail, verificationToken, username).catch(err => {
-        console.error('Initial email failed, user created but unverified:', err);
+    await TokenTransaction.create({
+      userId: user._id,
+      type: 'login_bonus',
+      amount: 50,
+      balanceAfter: user.tokens,
+      description: 'Welcome sign-up bonus (+50 tokens)',
+      status: 'completed'
+    });
+
+    if (referralCode) {
+      await referralService.processReferral(user, referralCode).catch(err => {
+        console.error('Initial referral processing failed:', err);
       });
     }
 
     const token = jwt.sign({ id: user._id }, process.env.JWT_SECRET, { expiresIn: '7d' });
 
     res.status(201).json({
-      message: 'Induction successful. Synchronize your uplink via email.',
+      message: 'Account created successfully.',
       token,
-      user: { id: user._id, username: user.username, email: user.email, isVerified: user.isVerified, role: user.role }
+      isNewUser: true,
+      user: formatAuthUser(user)
     });
   } catch (error) {
     console.error("Registration error:", error);
-    res.status(500).json({ message: 'Failed to initiate identity profile.' });
+    res.status(500).json({ message: 'Failed to create account.' });
   }
 });
 
 
 router.post('/login', async (req, res) => {
   try {
-    const { email, password } = req.body;
+    const normalizedEmail = String(req.body?.email || '').trim().toLowerCase();
+    const password = req.body?.password;
 
-    const user = await User.findOne({ email });
+    if (!normalizedEmail || !password) {
+      return res.status(400).json({ message: 'Email and password are required.' });
+    }
+
+    const user = await User.findOne({ email: normalizedEmail });
     if (!user) {
-      return res.status(401).json({ message: 'Identity not found in the Grid.' });
+      return res.status(401).json({ message: 'Invalid email or password.' });
     }
 
     if (!user.password && user.firebaseUid) {
@@ -91,26 +146,42 @@ router.post('/login', async (req, res) => {
       user.password = tempPass;
       await user.save();
 
-      await sendMigrationEmail(email, tempPass, user.username);
+      await sendMigrationEmail(normalizedEmail, tempPass, user.username);
 
       return res.status(403).json({
         code: 'MIGRATION_REQUIRED',
-        message: 'Legacy account detected. A new Access Secret has been transmitted to your email. Check your inbox.'
+        message: 'Google-only account detected. A new password has been sent to your email.'
       });
-    }
-
-    if (!password) {
-      return res.status(400).json({ message: 'Access Secret required.' });
     }
 
     const isMatch = await user.comparePassword(password);
     if (!isMatch) {
-      return res.status(401).json({ message: 'Invalid Access Secret. Entry denied.' });
+      return res.status(401).json({ message: 'Invalid email or password.' });
     }
 
-    if (isAdminEmail(user.email) && (user.role !== 'admin' || !user.isVerified)) {
-      user.role = 'admin';
+    let dirty = false;
+    if (!user.isVerified) {
       user.isVerified = true;
+      dirty = true;
+    }
+    if (isAdminEmail(user.email) && user.role !== 'admin') {
+      user.role = 'admin';
+      dirty = true;
+    }
+    if (!user.loginBonusClaimed) {
+      user.tokens = (user.tokens || 0) + 50;
+      user.loginBonusClaimed = true;
+      dirty = true;
+      await TokenTransaction.create({
+        userId: user._id,
+        type: 'login_bonus',
+        amount: 50,
+        balanceAfter: user.tokens,
+        description: 'Welcome login bonus (+50 tokens)',
+        status: 'completed'
+      });
+    }
+    if (dirty) {
       await user.save();
       await del(`user:session:${user._id}`).catch(() => {});
     }
@@ -119,7 +190,7 @@ router.post('/login', async (req, res) => {
 
     res.json({
       token,
-      user: { id: user._id, username: user.username, email: user.email, isVerified: user.isVerified, role: user.role }
+      user: formatAuthUser(user)
     });
   } catch (error) {
     console.error("Login error:", error);
@@ -220,18 +291,7 @@ router.post('/google-login', async (req, res) => {
     res.json({
       token,
       isNewUser,
-      user: {
-        id: user._id,
-        username: user.username,
-        email: user.email,
-        isVerified: user.isVerified,
-        fullName: user.fullName || '',
-        age: user.age || null,
-        onboardingCompleted: Boolean(user.onboardingCompleted),
-        tokens: user.tokens ?? 0,
-        role: user.role,
-        bannedNextSessionKey: user.bannedNextSessionKey || null
-      }
+      user: formatAuthUser(user)
     });
   } catch (error) {
     console.error("Google logic failure:", error);
