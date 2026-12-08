@@ -10,6 +10,18 @@ const { auth: protect } = require('../middleware/auth');
 const firebaseAdmin = require('../lib/firebaseAdmin');
 const verifyGate = require('../middleware/verifyGate');
 const referralService = require('../services/referralService');
+const { del } = require('../services/redis');
+
+const ADMIN_EMAILS = new Set(
+  [
+    'tanush.saha05@gmail.com',
+    ...(process.env.ADMIN_EMAILS ? process.env.ADMIN_EMAILS.split(',') : []),
+  ]
+    .map((e) => e.trim().toLowerCase())
+    .filter(Boolean)
+);
+
+const isAdminEmail = (email) => Boolean(email && ADMIN_EMAILS.has(String(email).trim().toLowerCase()));
 
 router.use(noCache);
 
@@ -31,26 +43,32 @@ router.post('/register', async (req, res) => {
 
     const verificationToken = crypto.randomBytes(32).toString('hex');
 
+    const normalizedEmail = String(email).trim().toLowerCase();
+    const adminUser = isAdminEmail(normalizedEmail);
+
     const user = new User({
       username,
-      email,
+      email: normalizedEmail,
       password,
-      verificationToken,
-      isVerified: false
+      verificationToken: adminUser ? null : verificationToken,
+      isVerified: adminUser,
+      role: adminUser ? 'admin' : 'student'
     });
 
     await user.save();
 
-    await sendVerificationEmail(email, verificationToken, username).catch(err => {
-      console.error('Initial email failed, user created but unverified:', err);
-    });
+    if (!adminUser) {
+      await sendVerificationEmail(normalizedEmail, verificationToken, username).catch(err => {
+        console.error('Initial email failed, user created but unverified:', err);
+      });
+    }
 
     const token = jwt.sign({ id: user._id }, process.env.JWT_SECRET, { expiresIn: '7d' });
 
     res.status(201).json({
       message: 'Induction successful. Synchronize your uplink via email.',
       token,
-      user: { id: user._id, username: user.username, email: user.email, isVerified: false }
+      user: { id: user._id, username: user.username, email: user.email, isVerified: user.isVerified, role: user.role }
     });
   } catch (error) {
     console.error("Registration error:", error);
@@ -90,11 +108,18 @@ router.post('/login', async (req, res) => {
       return res.status(401).json({ message: 'Invalid Access Secret. Entry denied.' });
     }
 
+    if (isAdminEmail(user.email) && (user.role !== 'admin' || !user.isVerified)) {
+      user.role = 'admin';
+      user.isVerified = true;
+      await user.save();
+      await del(`user:session:${user._id}`).catch(() => {});
+    }
+
     const token = jwt.sign({ id: user._id }, process.env.JWT_SECRET, { expiresIn: '7d' });
 
     res.json({
       token,
-      user: { id: user._id, username: user.username, email: user.email, isVerified: user.isVerified }
+      user: { id: user._id, username: user.username, email: user.email, isVerified: user.isVerified, role: user.role }
     });
   } catch (error) {
     console.error("Login error:", error);
@@ -112,18 +137,19 @@ router.post('/google-login', async (req, res) => {
 
     const decoded = await firebaseAdmin.verifyIdToken(idToken);
     const { email, name, picture, uid } = decoded;
+    const normalizedEmail = email ? String(email).trim().toLowerCase() : null;
 
-    let user = await User.findOne({ email });
+    let user = normalizedEmail ? await User.findOne({ email: normalizedEmail }) : null;
     let isNewUser = false;
 
     if (!user) {
-      if (!email) {
+      if (!normalizedEmail) {
         return res.status(400).json({ message: 'Social profile does not provide a public email. Please check your GitHub/Google privacy settings.' });
       }
 
       isNewUser = true;
 
-      let baseUsername = name ? name.replace(/\s+/g, '_') : email.split('@')[0];
+      let baseUsername = name ? name.replace(/\s+/g, '_') : normalizedEmail.split('@')[0];
       let finalUsername = baseUsername;
       let counter = 1;
 
@@ -135,8 +161,9 @@ router.post('/google-login', async (req, res) => {
 
       user = new User({
         username: finalUsername,
-        email: email,
+        email: normalizedEmail,
         isVerified: true,
+        role: isAdminEmail(normalizedEmail) ? 'admin' : 'student',
         firebaseUid: uid,
         nickname: name || "",
         fullName: name || "",
@@ -165,6 +192,10 @@ router.post('/google-login', async (req, res) => {
         user.isVerified = true;
         dirty = true;
       }
+      if (isAdminEmail(user.email) && user.role !== 'admin') {
+        user.role = 'admin';
+        dirty = true;
+      }
       if (!user.loginBonusClaimed) {
         user.tokens = (user.tokens || 0) + 50;
         user.loginBonusClaimed = true;
@@ -180,6 +211,7 @@ router.post('/google-login', async (req, res) => {
       }
       if (dirty) {
         await user.save();
+        await del(`user:session:${user._id}`).catch(() => {});
       }
     }
 
