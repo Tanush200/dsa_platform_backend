@@ -207,22 +207,22 @@ router.get('/checkout/:orderId', async (req, res) => {
   <style>
     body {
       margin: 0; font-family: -apple-system, BlinkMacSystemFont, sans-serif;
-      background: #030407; color: #fff; min-height: 100vh;
+      background: #003B2F; color: #fff; min-height: 100vh;
       display: flex; align-items: center; justify-content: center; padding: 20px;
     }
     .card {
-      width: 100%; max-width: 380px; background: #0B101B; border: 2px solid #1558C9;
+      width: 100%; max-width: 380px; background: #002B22; border: 2px solid #C8F2E4;
       border-radius: 20px; padding: 28px; text-align: center;
     }
     .badge {
-      display: inline-block; background: #1558C9; color: #fff; font-size: 11px;
-      font-weight: 800; padding: 4px 12px; border-radius: 999px; letter-spacing: 1px;
+      display: inline-block; background: #C8F2E4; color: #003B2F; font-size: 11px;
+      font-weight: 900; padding: 4px 12px; border-radius: 999px; letter-spacing: 1px;
     }
     h1 { font-size: 24px; margin: 16px 0 6px; }
-    p { color: #9BB4E3; font-size: 14px; margin: 0 0 22px; }
+    p { color: #C8F2E4; font-size: 14px; margin: 0 0 22px; }
     button {
-      width: 100%; background: #1558C9; color: #fff; border: none; border-radius: 14px;
-      padding: 15px; font-size: 15px; font-weight: 800; cursor: pointer;
+      width: 100%; background: #C8F2E4; color: #003B2F; border: none; border-radius: 14px;
+      padding: 15px; font-size: 15px; font-weight: 900; cursor: pointer;
     }
   </style>
 </head>
@@ -247,7 +247,7 @@ router.get('/checkout/:orderId', async (req, res) => {
           name: ${JSON.stringify(user?.fullName || user?.username || '')},
           email: ${JSON.stringify(user?.email || '')}
         },
-        theme: { color: "#1558C9" },
+        theme: { color: "#003B2F" },
         handler: function (response) {
           document.getElementById('statusMsg').innerText = 'Verifying payment...';
           fetch(${JSON.stringify(`${backendBase}/api/wallet/verify-callback`)}, {
