@@ -49,6 +49,54 @@ router.get('/solve-history', auth, async (req, res) => {
   }
 });
 
+router.put('/onboarding', auth, async (req, res) => {
+  try {
+    const { fullName, age } = req.body;
+    const trimmedName = String(fullName || '').trim();
+    const numericAge = Number(age);
+
+    if (trimmedName.length < 2 || trimmedName.length > 60) {
+      return res.status(400).json({ message: 'Please enter your full name (2-60 characters).' });
+    }
+    if (!Number.isInteger(numericAge) || numericAge < 10 || numericAge > 100) {
+      return res.status(400).json({ message: 'Please enter a valid age between 10 and 100.' });
+    }
+
+    const user = await User.findByIdAndUpdate(
+      req.user.id,
+      {
+        fullName: trimmedName,
+        age: numericAge,
+        onboardingCompleted: true,
+      },
+      { returnDocument: 'after' }
+    ).select('-password -solveHistory');
+
+    if (user) {
+      await del(`user:session:${req.user.id}`).catch(() => {});
+    }
+
+    res.json({
+      message: 'Onboarding completed',
+      user: {
+        id: user._id,
+        username: user.username,
+        email: user.email,
+        isVerified: user.isVerified,
+        fullName: user.fullName,
+        age: user.age,
+        onboardingCompleted: user.onboardingCompleted,
+        tokens: user.tokens ?? 0,
+        role: user.role,
+        bannedNextSessionKey: user.bannedNextSessionKey || null,
+      },
+    });
+  } catch (err) {
+    console.error('Onboarding update error:', err);
+    res.status(500).json({ message: 'Failed to save onboarding details' });
+  }
+});
+
 router.put('/timeline', auth, async (req, res) => {
   try {
     const { durationDays } = req.body;

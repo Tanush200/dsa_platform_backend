@@ -1,26 +1,52 @@
-const { Queue } = require('bullmq');
+const activeTimers = new Map();
 
-const Redis = require('ioredis');
+function scheduleTimer(jobId, fn, delay) {
+  if (activeTimers.has(jobId)) {
+    clearTimeout(activeTimers.get(jobId));
+  }
+  const handle = setTimeout(async () => {
+    activeTimers.delete(jobId);
+    try {
+      await fn();
+    } catch (err) {
+      console.error(`[Friendly Queue] Timer ${jobId} failed:`, err);
+    }
+  }, delay);
+  activeTimers.set(jobId, handle);
+}
 
-const connection = new Redis(process.env.REDIS_URL || 'redis://localhost:6379', {
-    maxRetriesPerRequest: null,
-});
-
-const friendlyQueue = new Queue('friendlyDuelQueue', { connection });
+async function runWithRetry(fn, attempts = 3, baseDelay = 1000) {
+  for (let i = 0; i < attempts; i++) {
+    try {
+      return await fn();
+    } catch (err) {
+      if (i === attempts - 1) throw err;
+      await new Promise((r) => setTimeout(r, baseDelay * Math.pow(2, i)));
+    }
+  }
+}
 
 async function addFriendlyQuestionTimer(roomId, userId, qIndex, delay) {
-    await friendlyQueue.add('friendlyQuestionTimeout',
-        { roomId, userId, qIndex },
-        { delay, jobId: `friendly-q-${roomId}-${userId}-${qIndex}` }
-    );
-
+  const jobId = `friendly-q-${roomId}-${userId}-${qIndex}`;
+  scheduleTimer(
+    jobId,
+    async () => {
+      const { handleFriendlyQuestionTimeout } = require('../workers/friendlyWorker');
+      await handleFriendlyQuestionTimeout({ roomId, userId, qIndex });
+    },
+    delay
+  );
 }
 
 async function addFriendlyEndMatchJob(data) {
-    await friendlyQueue.add('saveFriendlyMatchResult', data, {
-        attempts: 3,
-        backoff: { type: 'exponential', delay: 1000 }
-    });
+  setImmediate(async () => {
+    try {
+      const { saveFriendlyMatchResult } = require('../workers/friendlyWorker');
+      await runWithRetry(() => saveFriendlyMatchResult(data), 3, 1000);
+    } catch (err) {
+      console.error('[Friendly Queue] Save Match failed after retries:', err);
+    }
+  });
 }
 
-module.exports = { addFriendlyQuestionTimer, addFriendlyEndMatchJob, friendlyQueue };
+module.exports = { addFriendlyQuestionTimer, addFriendlyEndMatchJob };

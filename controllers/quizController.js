@@ -1,0 +1,879 @@
+const QuizSession = require('../models/QuizSession');
+const QuizEntry = require('../models/QuizEntry');
+const TokenTransaction = require('../models/TokenTransaction');
+const GkNote = require('../models/GkNote');
+const User = require('../models/User');
+const { del } = require('../services/redis');
+const {
+  buildSessionTimes,
+  getNextSessionKey,
+  getPhaseForSession,
+  getCurrentScheduleState,
+  getRewardForRank,
+  DEFAULT_GS_BANK,
+} = require('../utils/quizSchedule');
+
+const DEFAULT_GK_NOTES = [
+  {
+    title: 'Indian Constitution: Key Fundamental Rights',
+    category: 'Polity',
+    summary: 'Articles 14 to 32 quick revision for 15-question GS rounds.',
+    content:
+      '• Article 14: Equality before law\n• Article 17: Abolition of Untouchability\n• Article 19: Six freedoms including speech & expression\n• Article 21: Protection of life and personal liberty\n• Article 21A: Right to free & compulsory education (6-14 years)\n• Article 32: Right to Constitutional Remedies (Heart & Soul of Constitution - Dr. B.R. Ambedkar)',
+  },
+  {
+    title: 'Atmospheric Gases & Planetary Highlights',
+    category: 'Science & Space',
+    summary: 'Most asked General Science & Astronomy facts.',
+    content:
+      '• Atmosphere composition: Nitrogen (~78%), Oxygen (~21%), Argon (~0.93%), CO2 (~0.04%)\n• Highest moon count: Saturn\n• Closest planet to Sun: Mercury; Hottest planet: Venus\n• Barometer measures atmospheric pressure; Ammeter measures electric current; Ohm is the SI unit of resistance.',
+  },
+  {
+    title: 'Modern Indian History Timeline',
+    category: 'History',
+    summary: 'Critical years from 1757 to 1949.',
+    content:
+      '• 1757: Battle of Plassey\n• 1764: Battle of Buxar\n• 1857: First War of Independence\n• 1935: RBI established (Nationalized in 1949)\n• 1942: Quit India Movement\n• "The Discovery of India" was written by Jawaharlal Nehru.',
+  },
+  {
+    title: 'Indian Rivers, Straits & National Parks',
+    category: 'Geography',
+    summary: 'High-frequency geography trivia for daily GS quizzes.',
+    content:
+      '• Kosi River: Known as the "Sorrow of Bihar"\n• Palk Strait: Separates India from Sri Lanka\n• Kaziranga National Park (Assam): Famous for one-horned rhinoceros\n• Sundarbans (West Bengal): Largest mangrove forest & Royal Bengal Tiger habitat.',
+  },
+];
+
+async function ensureDefaultGkNotes() {
+  const count = await GkNote.countDocuments();
+  if (count === 0) {
+    await GkNote.insertMany(DEFAULT_GK_NOTES);
+  }
+}
+
+/**
+ * Find or create a QuizSession for a dateStr + slot, ensuring 15 GS questions are loaded
+ * (admin-configured questions always stay intact; default GS bank fills only if empty).
+ */
+async function ensureSessionDoc(dateStr, slot) {
+  const times = buildSessionTimes(dateStr, slot);
+  let session = await QuizSession.findOne({ sessionKey: times.sessionKey });
+  if (!session) {
+    session = await QuizSession.create({
+      ...times,
+      questions: DEFAULT_GS_BANK,
+    });
+  } else if (!session.questions || session.questions.length === 0) {
+    session.questions = DEFAULT_GS_BANK;
+    await session.save();
+  }
+  return session;
+}
+
+/**
+ * Compute official ranking and distribute token rewards atomically once session.resultAt passes.
+ */
+async function finalizeSessionResults(sessionKey) {
+  const session = await QuizSession.findOne({ sessionKey });
+  if (!session) return null;
+  if (session.resultsFinalized && session.rewardsDistributed) {
+    return session;
+  }
+
+  // Acquire atomic lock on session finalization
+  const locked = await QuizSession.findOneAndUpdate(
+    { _id: session._id, rewardsDistributed: false },
+    { $set: { resultsFinalized: true, rewardsDistributed: true } },
+    { new: true }
+  );
+  if (!locked) {
+    return QuizSession.findOne({ sessionKey });
+  }
+
+  const validEntries = await QuizEntry.find({
+    sessionKey,
+    disqualified: false,
+  }).sort({ score: -1, totalTimeMs: 1, submittedAt: 1, joinedLobbyAt: 1 });
+
+  for (let idx = 0; idx < validEntries.length; idx++) {
+    const entry = validEntries[idx];
+    const rank = idx + 1;
+    const reward = getRewardForRank(rank);
+
+    entry.rank = rank;
+    entry.rewardTokens = reward;
+
+    if (reward > 0 && !entry.rewardCredited) {
+      const updatedUser = await User.findByIdAndUpdate(
+        entry.userId,
+        { $inc: { tokens: reward } },
+        { new: true }
+      );
+      if (updatedUser) {
+        await TokenTransaction.create({
+          userId: entry.userId,
+          type: 'quiz_reward',
+          amount: reward,
+          balanceAfter: updatedUser.tokens,
+          description: `Rank #${rank} reward in ${session.title}`,
+          status: 'completed',
+          sessionKey,
+        });
+        await del(`user:session:${entry.userId}`).catch(() => {});
+      }
+      entry.rewardCredited = true;
+    }
+
+    await entry.save();
+  }
+
+  return locked;
+}
+
+function sanitizeSessionForUser(session) {
+  return {
+    _id: session._id,
+    sessionKey: session.sessionKey,
+    dateStr: session.dateStr,
+    slot: session.slot,
+    title: session.title,
+    description: session.description,
+    lobbyOpenAt: session.lobbyOpenAt,
+    startTime: session.startTime,
+    endTime: session.endTime,
+    resultAt: session.resultAt,
+    durationSeconds: session.durationSeconds,
+    entryFeeTokens: session.entryFeeTokens,
+    questionCount: session.questions?.length || 15,
+    resultsFinalized: session.resultsFinalized,
+  };
+}
+
+const PRIZE_TABLE = [
+  { label: '1st Place', tokens: 600 },
+  { label: '2nd Place', tokens: 400 },
+  { label: '3rd Place', tokens: 300 },
+  { label: '4th – 10th', tokens: 150 },
+  { label: '11th – 30th', tokens: 75 },
+  { label: '31st – 100th', tokens: 25 },
+];
+
+exports.getDashboard = async (req, res) => {
+  try {
+    const now = new Date();
+    const schedule = getCurrentScheduleState(now);
+
+    const [activeSessionDoc, latestSessionDoc, userDoc] = await Promise.all([
+      ensureSessionDoc(schedule.activeSession.dateStr, schedule.activeSession.slot),
+      QuizSession.findOne({ sessionKey: schedule.latestCompletedSession.sessionKey }),
+      User.findById(req.user._id).select(
+        'username fullName age onboardingCompleted tokens bannedNextSessionKey email role'
+      ),
+    ]);
+
+    if (latestSessionDoc && now >= latestSessionDoc.resultAt && !latestSessionDoc.resultsFinalized) {
+      await finalizeSessionResults(latestSessionDoc.sessionKey);
+    }
+
+    const [myEntry, lobbyCount, latestLeaderboard] = await Promise.all([
+      QuizEntry.findOne({ sessionKey: activeSessionDoc.sessionKey, userId: req.user._id }).lean(),
+      QuizEntry.countDocuments({ sessionKey: activeSessionDoc.sessionKey }),
+      latestSessionDoc
+        ? QuizEntry.find({ sessionKey: latestSessionDoc.sessionKey, disqualified: false })
+            .sort({ rank: 1, score: -1, totalTimeMs: 1 })
+            .limit(10)
+            .populate('userId', 'username fullName nickname')
+            .lean()
+        : Promise.resolve([]),
+    ]);
+
+    const isBannedThisSession =
+      Boolean(userDoc?.bannedNextSessionKey) &&
+      userDoc.bannedNextSessionKey === activeSessionDoc.sessionKey;
+
+    res.json({
+      serverTime: now.toISOString(),
+      phase: getPhaseForSession(activeSessionDoc, now),
+      user: {
+        id: userDoc._id,
+        username: userDoc.username,
+        fullName: userDoc.fullName || '',
+        age: userDoc.age || null,
+        onboardingCompleted: Boolean(userDoc.onboardingCompleted),
+        tokens: userDoc.tokens ?? 0,
+        bannedNextSessionKey: userDoc.bannedNextSessionKey || null,
+        role: userDoc.role,
+      },
+      activeSession: sanitizeSessionForUser(activeSessionDoc),
+      myEntry: myEntry || null,
+      lobbyCount,
+      isBannedThisSession,
+      latestCompletedSession: latestSessionDoc ? sanitizeSessionForUser(latestSessionDoc) : null,
+      latestLeaderboardPreview: latestLeaderboard.map((e, idx) => ({
+        rank: e.rank || idx + 1,
+        name: e.userId?.fullName || e.userId?.nickname || e.userId?.username || 'Player',
+        score: e.score,
+        correctCount: e.correctCount,
+        totalTimeMs: e.totalTimeMs,
+        rewardTokens: e.rewardTokens,
+      })),
+      prizeTable: PRIZE_TABLE,
+    });
+  } catch (err) {
+    console.error('getDashboard error:', err);
+    res.status(500).json({ message: 'Failed to load quiz dashboard' });
+  }
+};
+
+exports.joinSession = async (req, res) => {
+  try {
+    const now = new Date();
+    const { sessionKey: requestedKey, entryMethod, adVerified } = req.body;
+
+    const schedule = getCurrentScheduleState(now);
+    const targetKey = requestedKey || schedule.activeSession.sessionKey;
+    const [dateStr, slot] = String(targetKey).split('_');
+
+    if (!dateStr || (slot !== 'morning' && slot !== 'evening')) {
+      return res.status(400).json({ message: 'Invalid session key' });
+    }
+
+    const session = await ensureSessionDoc(dateStr, slot);
+
+    if (now >= session.endTime) {
+      return res.status(400).json({ message: 'This quiz session has already ended.' });
+    }
+
+    const user = await User.findById(req.user._id);
+    if (!user) return res.status(404).json({ message: 'User not found' });
+
+    if (user.bannedNextSessionKey === session.sessionKey) {
+      return res.status(403).json({
+        code: 'SESSION_BANNED',
+        message:
+          'You are banned from this session due to >3 anti-cheat warnings in your previous quiz. You can join the next session.',
+      });
+    }
+
+    const existingEntry = await QuizEntry.findOne({
+      sessionKey: session.sessionKey,
+      userId: user._id,
+    });
+
+    if (existingEntry) {
+      if (existingEntry.disqualified) {
+        return res.status(403).json({
+          code: 'DISQUALIFIED',
+          message: 'You were disqualified from this session due to anti-cheat violations.',
+        });
+      }
+      return res.json({
+        message: 'Already entered this session',
+        entry: existingEntry,
+        tokensRemaining: user.tokens,
+        session: sanitizeSessionForUser(session),
+      });
+    }
+
+    let tokensSpent = 0;
+    let resolvedMethod = entryMethod;
+
+    if (resolvedMethod === 'tokens') {
+      const fee = session.entryFeeTokens || 7;
+      const updatedUser = await User.findOneAndUpdate(
+        { _id: user._id, tokens: { $gte: fee } },
+        { $inc: { tokens: -fee } },
+        { new: true }
+      );
+      if (!updatedUser) {
+        return res.status(400).json({
+          code: 'INSUFFICIENT_TOKENS',
+          message: `You need ${fee} tokens to join, or watch an ad for free entry.`,
+        });
+      }
+      tokensSpent = fee;
+      user.tokens = updatedUser.tokens;
+
+      await TokenTransaction.create({
+        userId: user._id,
+        type: 'quiz_entry',
+        amount: -fee,
+        balanceAfter: updatedUser.tokens,
+        description: `Joined ${session.title}`,
+        status: 'completed',
+        sessionKey: session.sessionKey,
+      });
+      await del(`user:session:${user._id}`).catch(() => {});
+    } else if (resolvedMethod === 'ad') {
+      if (!adVerified) {
+        return res.status(400).json({ message: 'Please complete watching the ad to unlock entry.' });
+      }
+    } else {
+      return res.status(400).json({ message: 'entryMethod must be "tokens" or "ad"' });
+    }
+
+    const entry = await QuizEntry.create({
+      sessionId: session._id,
+      sessionKey: session.sessionKey,
+      userId: user._id,
+      entryMethod: resolvedMethod,
+      tokensSpent,
+      adVerified: resolvedMethod === 'ad',
+      joinedLobbyAt: now,
+    });
+
+    const lobbyCount = await QuizEntry.countDocuments({ sessionKey: session.sessionKey });
+
+    if (global.io) {
+      global.io.emit('quiz:lobbyUpdate', { sessionKey: session.sessionKey, lobbyCount });
+    }
+
+    res.status(201).json({
+      message: 'Entry confirmed! Welcome to the Waiting Lobby.',
+      entry,
+      lobbyCount,
+      tokensRemaining: user.tokens,
+      session: sanitizeSessionForUser(session),
+    });
+  } catch (err) {
+    console.error('joinSession error:', err);
+    res.status(500).json({ message: 'Failed to join quiz session' });
+  }
+};
+
+exports.getLobbyStatus = async (req, res) => {
+  try {
+    const now = new Date();
+    const { sessionKey } = req.params;
+    const session = await QuizSession.findOne({ sessionKey });
+    if (!session) return res.status(404).json({ message: 'Session not found' });
+
+    const [entry, lobbyCount] = await Promise.all([
+      QuizEntry.findOne({ sessionKey, userId: req.user._id }).lean(),
+      QuizEntry.countDocuments({ sessionKey }),
+    ]);
+
+    res.json({
+      serverTime: now.toISOString(),
+      phase: getPhaseForSession(session, now),
+      lobbyCount,
+      hasJoined: Boolean(entry),
+      disqualified: Boolean(entry?.disqualified),
+      session: sanitizeSessionForUser(session),
+    });
+  } catch (err) {
+    res.status(500).json({ message: 'Failed to fetch lobby status' });
+  }
+};
+
+exports.getSessionQuestions = async (req, res) => {
+  try {
+    const now = new Date();
+    const { sessionKey } = req.params;
+
+    const session = await QuizSession.findOne({ sessionKey });
+    if (!session) return res.status(404).json({ message: 'Quiz session not found' });
+
+    const entry = await QuizEntry.findOne({ sessionKey, userId: req.user._id });
+    if (!entry) {
+      return res.status(403).json({ message: 'Join the session via tokens or ad first.' });
+    }
+    if (entry.disqualified) {
+      return res.status(403).json({
+        code: 'DISQUALIFIED',
+        message: 'Disqualified due to anti-cheat violations.',
+      });
+    }
+    if (entry.submittedAt) {
+      return res.status(400).json({
+        code: 'ALREADY_SUBMITTED',
+        message: 'You have already submitted this session.',
+      });
+    }
+
+    if (now < session.startTime) {
+      return res.status(425).json({
+        code: 'NOT_STARTED',
+        message: 'Session has not started yet. Wait in lobby.',
+        startTime: session.startTime,
+        serverTime: now.toISOString(),
+      });
+    }
+
+    if (now >= session.endTime) {
+      return res.status(400).json({
+        code: 'SESSION_ENDED',
+        message: 'Quiz window (360s) has ended.',
+        resultAt: session.resultAt,
+      });
+    }
+
+    if (!entry.startedQuizAt) {
+      entry.startedQuizAt = now;
+      await entry.save();
+    }
+
+    const sanitizedQuestions = (session.questions || []).slice(0, 15).map((q, index) => ({
+      index,
+      _id: q._id,
+      questionText: q.questionText,
+      options: q.options,
+      topic: q.topic || 'General Awareness',
+    }));
+
+    res.json({
+      serverTime: now.toISOString(),
+      session: sanitizeSessionForUser(session),
+      cheatWarnings: entry.cheatWarnings || 0,
+      maxWarnings: 3,
+      questions: sanitizedQuestions,
+    });
+  } catch (err) {
+    console.error('getSessionQuestions error:', err);
+    res.status(500).json({ message: 'Failed to load quiz questions' });
+  }
+};
+
+exports.recordCheatStrike = async (req, res) => {
+  try {
+    const { sessionKey, reason } = req.body;
+    if (!sessionKey) return res.status(400).json({ message: 'sessionKey is required' });
+
+    const entry = await QuizEntry.findOneAndUpdate(
+      { sessionKey, userId: req.user._id, disqualified: false },
+      { $inc: { cheatWarnings: 1 } },
+      { new: true }
+    );
+
+    if (!entry) {
+      return res.status(404).json({ message: 'Active quiz entry not found' });
+    }
+
+    await User.findByIdAndUpdate(req.user._id, { $inc: { cheatStrikes: 1 } });
+
+    if (entry.cheatWarnings > 3) {
+      const nextSessionKey = getNextSessionKey(sessionKey);
+      entry.disqualified = true;
+      entry.disqualifiedReason = reason || 'Exceeded 3 anti-cheat warnings (app/screen switch)';
+      entry.submittedAt = new Date();
+      entry.score = 0;
+      await entry.save();
+
+      await User.findByIdAndUpdate(req.user._id, {
+        $set: { bannedNextSessionKey: nextSessionKey },
+      });
+      await del(`user:session:${req.user._id}`).catch(() => {});
+
+      return res.json({
+        warnings: entry.cheatWarnings,
+        maxWarnings: 3,
+        disqualified: true,
+        bannedNextSessionKey: nextSessionKey,
+        message:
+          'Disqualified: More than 3 anti-cheat warnings detected. You are banned for the next session only.',
+      });
+    }
+
+    res.json({
+      warnings: entry.cheatWarnings,
+      maxWarnings: 3,
+      disqualified: false,
+      message: `Anti-cheat Warning ${entry.cheatWarnings}/3: Do not switch apps or leave the quiz screen.`,
+    });
+  } catch (err) {
+    console.error('recordCheatStrike error:', err);
+    res.status(500).json({ message: 'Failed to record anti-cheat event' });
+  }
+};
+
+exports.submitQuiz = async (req, res) => {
+  try {
+    const now = new Date();
+    const { sessionKey, answers = [], totalTimeMs } = req.body;
+    if (!sessionKey) return res.status(400).json({ message: 'sessionKey is required' });
+
+    const [session, entry] = await Promise.all([
+      QuizSession.findOne({ sessionKey }),
+      QuizEntry.findOne({ sessionKey, userId: req.user._id }),
+    ]);
+
+    if (!session || !entry) {
+      return res.status(404).json({ message: 'Session or entry not found' });
+    }
+    if (entry.disqualified) {
+      return res.status(403).json({
+        code: 'DISQUALIFIED',
+        message: 'Entry disqualified due to anti-cheat violations.',
+      });
+    }
+    if (entry.submittedAt) {
+      return res.json({
+        alreadySubmitted: true,
+        score: entry.score,
+        correctCount: entry.correctCount,
+        wrongCount: entry.wrongCount,
+        totalQuestions: session.questions.length,
+        resultAt: session.resultAt,
+        serverTime: now.toISOString(),
+      });
+    }
+
+    // Allow a small 15-second network grace buffer past endTime for auto-submit payloads
+    if (now.getTime() > session.endTime.getTime() + 15000) {
+      return res.status(400).json({ message: 'Submission window closed.' });
+    }
+
+    const answerMap = new Map();
+    for (const ans of answers) {
+      if (typeof ans?.questionIndex === 'number') {
+        answerMap.set(ans.questionIndex, ans);
+      }
+    }
+
+    let correctCount = 0;
+    let wrongCount = 0;
+    const normalizedAnswers = [];
+
+    session.questions.forEach((q, idx) => {
+      const provided = answerMap.get(idx);
+      const selected =
+        provided && typeof provided.selectedOption === 'number' ? provided.selectedOption : null;
+      if (selected !== null) {
+        if (selected === q.correctAnswer) correctCount++;
+        else wrongCount++;
+      }
+      normalizedAnswers.push({
+        questionIndex: idx,
+        selectedOption: selected,
+        timeSpentMs: Number(provided?.timeSpentMs) || 0,
+      });
+    });
+
+    const elapsedMs =
+      typeof totalTimeMs === 'number' && totalTimeMs >= 0
+        ? Math.min(totalTimeMs, 360000)
+        : Math.min(
+            Math.max(0, now.getTime() - (entry.startedQuizAt || session.startTime).getTime()),
+            360000
+          );
+
+    const score = correctCount * 10;
+
+    entry.answers = normalizedAnswers;
+    entry.correctCount = correctCount;
+    entry.wrongCount = wrongCount;
+    entry.score = score;
+    entry.totalTimeMs = elapsedMs;
+    entry.submittedAt = now;
+    await entry.save();
+
+    res.json({
+      submitted: true,
+      score,
+      correctCount,
+      wrongCount,
+      totalQuestions: session.questions.length,
+      totalTimeMs: elapsedMs,
+      resultAt: session.resultAt,
+      serverTime: now.toISOString(),
+    });
+  } catch (err) {
+    console.error('submitQuiz error:', err);
+    res.status(500).json({ message: 'Failed to submit quiz answers' });
+  }
+};
+
+exports.markPostQuizAdWatched = async (req, res) => {
+  try {
+    const { sessionKey } = req.body;
+    await QuizEntry.findOneAndUpdate(
+      { sessionKey, userId: req.user._id },
+      { $set: { postQuizAdWatched: true } }
+    );
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ message: 'Failed to update ad state' });
+  }
+};
+
+exports.getSessionResults = async (req, res) => {
+  try {
+    const now = new Date();
+    const { sessionKey } = req.params;
+
+    let session = await QuizSession.findOne({ sessionKey });
+    if (!session) return res.status(404).json({ message: 'Session not found' });
+
+    const myEntry = await QuizEntry.findOne({ sessionKey, userId: req.user._id }).lean();
+
+    if (now < session.resultAt) {
+      return res.json({
+        ready: false,
+        serverTime: now.toISOString(),
+        resultAt: session.resultAt,
+        session: sanitizeSessionForUser(session),
+        myEntry: myEntry || null,
+      });
+    }
+
+    if (!session.resultsFinalized || !session.rewardsDistributed) {
+      session = await finalizeSessionResults(sessionKey);
+    }
+
+    const [entries, updatedMyEntry, totalParticipants] = await Promise.all([
+      QuizEntry.find({ sessionKey, disqualified: false })
+        .sort({ rank: 1, score: -1, totalTimeMs: 1 })
+        .limit(100)
+        .populate('userId', 'username fullName nickname')
+        .lean(),
+      QuizEntry.findOne({ sessionKey, userId: req.user._id }).lean(),
+      QuizEntry.countDocuments({ sessionKey }),
+    ]);
+
+    res.json({
+      ready: true,
+      serverTime: now.toISOString(),
+      resultAt: session.resultAt,
+      session: sanitizeSessionForUser(session),
+      totalParticipants,
+      myEntry: updatedMyEntry || null,
+      leaderboard: entries.map((e, i) => ({
+        rank: e.rank || i + 1,
+        userId: e.userId?._id,
+        name: e.userId?.fullName || e.userId?.nickname || e.userId?.username || 'Player',
+        score: e.score,
+        correctCount: e.correctCount,
+        wrongCount: e.wrongCount,
+        totalTimeMs: e.totalTimeMs,
+        rewardTokens: e.rewardTokens || 0,
+        isMe: String(e.userId?._id) === String(req.user._id),
+      })),
+    });
+  } catch (err) {
+    console.error('getSessionResults error:', err);
+    res.status(500).json({ message: 'Failed to load session results' });
+  }
+};
+
+exports.getLatestLeaderboard = async (req, res) => {
+  try {
+    const now = new Date();
+    const recentSessions = await QuizSession.find({ resultAt: { $lte: now } })
+      .sort({ resultAt: -1 })
+      .limit(10)
+      .lean();
+
+    if (recentSessions.length === 0) {
+      return res.json({
+        session: null,
+        leaderboard: [],
+        myEntry: null,
+        recentSessions: [],
+        prizeTable: PRIZE_TABLE,
+      });
+    }
+
+    const requestedKey = req.query.sessionKey || recentSessions[0].sessionKey;
+    const targetSession = await QuizSession.findOne({ sessionKey: requestedKey });
+
+    if (targetSession && !targetSession.resultsFinalized) {
+      await finalizeSessionResults(targetSession.sessionKey);
+    }
+
+    const [entries, myEntry] = await Promise.all([
+      QuizEntry.find({ sessionKey: requestedKey, disqualified: false })
+        .sort({ rank: 1, score: -1, totalTimeMs: 1 })
+        .limit(100)
+        .populate('userId', 'username fullName nickname')
+        .lean(),
+      QuizEntry.findOne({ sessionKey: requestedKey, userId: req.user._id }).lean(),
+    ]);
+
+    res.json({
+      session: targetSession ? sanitizeSessionForUser(targetSession) : null,
+      myEntry: myEntry || null,
+      prizeTable: PRIZE_TABLE,
+      recentSessions: recentSessions.map((s) => ({
+        sessionKey: s.sessionKey,
+        title: s.title,
+        dateStr: s.dateStr,
+        slot: s.slot,
+      })),
+      leaderboard: entries.map((e, i) => ({
+        rank: e.rank || i + 1,
+        name: e.userId?.fullName || e.userId?.nickname || e.userId?.username || 'Player',
+        score: e.score,
+        correctCount: e.correctCount,
+        totalTimeMs: e.totalTimeMs,
+        rewardTokens: e.rewardTokens || 0,
+        isMe: String(e.userId?._id) === String(req.user._id),
+      })),
+    });
+  } catch (err) {
+    console.error('getLatestLeaderboard error:', err);
+    res.status(500).json({ message: 'Failed to load leaderboard' });
+  }
+};
+
+exports.getGkNotes = async (req, res) => {
+  try {
+    await ensureDefaultGkNotes();
+    const notes = await GkNote.find({ active: true }).sort({ createdAt: -1 }).lean();
+    res.json({ notes });
+  } catch (err) {
+    res.status(500).json({ message: 'Failed to load GK notes' });
+  }
+};
+
+// ---------------- ADMIN ENDPOINTS ----------------
+
+exports.adminListSessions = async (req, res) => {
+  try {
+    const sessions = await QuizSession.find({})
+      .sort({ startTime: -1 })
+      .limit(30)
+      .lean();
+
+    const keys = sessions.map((s) => s.sessionKey);
+    const counts = await QuizEntry.aggregate([
+      { $match: { sessionKey: { $in: keys } } },
+      { $group: { _id: '$sessionKey', count: { $sum: 1 } } },
+    ]);
+    const countMap = Object.fromEntries(counts.map((c) => [c._id, c.count]));
+
+    res.json({
+      sessions: sessions.map((s) => ({
+        ...sanitizeSessionForUser(s),
+        participantCount: countMap[s.sessionKey] || 0,
+      })),
+    });
+  } catch (err) {
+    res.status(500).json({ message: 'Failed to list scheduled quiz sessions' });
+  }
+};
+
+exports.adminGetSession = async (req, res) => {
+  try {
+    const { dateStr, slot } = req.query;
+    if (!dateStr || (slot !== 'morning' && slot !== 'evening')) {
+      return res.status(400).json({ message: 'Provide dateStr (YYYY-MM-DD) and slot (morning|evening)' });
+    }
+    const times = buildSessionTimes(dateStr, slot);
+    const existing = await QuizSession.findOne({ sessionKey: times.sessionKey }).lean();
+
+    if (existing) {
+      return res.json({ session: existing, isNew: false });
+    }
+
+    res.json({
+      session: {
+        ...times,
+        description:
+          '15 General Awareness Questions • 360 Seconds • Live Leaderboard & Token Rewards',
+        questions: DEFAULT_GS_BANK,
+      },
+      isNew: true,
+    });
+  } catch (err) {
+    res.status(500).json({ message: 'Failed to load admin session' });
+  }
+};
+
+exports.adminUpsertSession = async (req, res) => {
+  try {
+    const { dateStr, slot, title, description, questions } = req.body;
+    if (!dateStr || (slot !== 'morning' && slot !== 'evening')) {
+      return res.status(400).json({ message: 'dateStr and slot (morning|evening) are required' });
+    }
+    if (!Array.isArray(questions) || questions.length !== 15) {
+      return res.status(400).json({
+        message: `Exactly 15 General Awareness (GS) questions are required (received ${
+          Array.isArray(questions) ? questions.length : 0
+        }).`,
+      });
+    }
+
+    for (let i = 0; i < questions.length; i++) {
+      const q = questions[i];
+      if (!q.questionText || !Array.isArray(q.options) || q.options.length < 2) {
+        return res.status(400).json({ message: `Question #${i + 1} is incomplete.` });
+      }
+      if (typeof q.correctAnswer !== 'number' || q.correctAnswer < 0 || q.correctAnswer >= q.options.length) {
+        return res.status(400).json({ message: `Question #${i + 1} has an invalid correctAnswer index.` });
+      }
+    }
+
+    const times = buildSessionTimes(dateStr, slot);
+    const session = await QuizSession.findOneAndUpdate(
+      { sessionKey: times.sessionKey },
+      {
+        $set: {
+          ...times,
+          title: title || times.title,
+          description:
+            description ||
+            '15 General Awareness Questions • 360 Seconds • Live Leaderboard & Token Rewards',
+          questions: questions.map((q) => ({
+            questionText: String(q.questionText).trim(),
+            options: q.options.map((o) => String(o).trim()),
+            correctAnswer: Number(q.correctAnswer),
+            topic: q.topic ? String(q.topic).trim() : 'General Awareness',
+            explanation: q.explanation ? String(q.explanation).trim() : '',
+          })),
+          createdBy: req.user._id,
+        },
+      },
+      { upsert: true, new: true }
+    );
+
+    res.json({
+      message: `Scheduled 15 GS questions for ${times.title} (${dateStr})`,
+      session,
+    });
+  } catch (err) {
+    console.error('adminUpsertSession error:', err);
+    res.status(500).json({ message: 'Failed to save scheduled GS session' });
+  }
+};
+
+exports.adminFinalizeSession = async (req, res) => {
+  try {
+    const { sessionKey } = req.params;
+    const session = await finalizeSessionResults(sessionKey);
+    if (!session) return res.status(404).json({ message: 'Session not found' });
+    res.json({ message: 'Results finalized and rewards distributed.', session });
+  } catch (err) {
+    res.status(500).json({ message: 'Failed to finalize session' });
+  }
+};
+
+exports.adminCreateNote = async (req, res) => {
+  try {
+    const { title, category, summary, content } = req.body;
+    if (!title || !content) {
+      return res.status(400).json({ message: 'title and content are required' });
+    }
+    const note = await GkNote.create({
+      title,
+      category: category || 'General Awareness',
+      summary: summary || '',
+      content,
+      createdBy: req.user._id,
+    });
+    res.status(201).json({ note });
+  } catch (err) {
+    res.status(500).json({ message: 'Failed to create GK note' });
+  }
+};
+
+exports.adminDeleteNote = async (req, res) => {
+  try {
+    await GkNote.findByIdAndDelete(req.params.id);
+    res.json({ message: 'Note deleted' });
+  } catch (err) {
+    res.status(500).json({ message: 'Failed to delete GK note' });
+  }
+};
+
+module.exports.finalizeSessionResults = finalizeSessionResults;
+module.exports.ensureSessionDoc = ensureSessionDoc;

@@ -4,6 +4,7 @@ const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
 const { noCache } = require('../middleware/cache');
 const User = require('../models/User');
+const TokenTransaction = require('../models/TokenTransaction');
 const { sendVerificationEmail, sendMigrationEmail } = require('../services/emailService');
 const { auth: protect } = require('../middleware/auth');
 const firebaseAdmin = require('../lib/firebaseAdmin');
@@ -137,9 +138,21 @@ router.post('/google-login', async (req, res) => {
         email: email,
         isVerified: true,
         firebaseUid: uid,
-        nickname: name || ""
+        nickname: name || "",
+        fullName: name || "",
+        tokens: 50,
+        loginBonusClaimed: true
       });
       await user.save();
+
+      await TokenTransaction.create({
+        userId: user._id,
+        type: 'login_bonus',
+        amount: 50,
+        balanceAfter: user.tokens,
+        description: 'Welcome login bonus (+50 tokens)',
+        status: 'completed'
+      });
 
       if (referralCode) {
         await referralService.processReferral(user, referralCode).catch(err => {
@@ -147,8 +160,25 @@ router.post('/google-login', async (req, res) => {
         });
       }
     } else {
+      let dirty = false;
       if (!user.isVerified) {
         user.isVerified = true;
+        dirty = true;
+      }
+      if (!user.loginBonusClaimed) {
+        user.tokens = (user.tokens || 0) + 50;
+        user.loginBonusClaimed = true;
+        dirty = true;
+        await TokenTransaction.create({
+          userId: user._id,
+          type: 'login_bonus',
+          amount: 50,
+          balanceAfter: user.tokens,
+          description: 'Welcome login bonus (+50 tokens)',
+          status: 'completed'
+        });
+      }
+      if (dirty) {
         await user.save();
       }
     }
@@ -158,7 +188,18 @@ router.post('/google-login', async (req, res) => {
     res.json({
       token,
       isNewUser,
-      user: { id: user._id, username: user.username, email: user.email, isVerified: user.isVerified }
+      user: {
+        id: user._id,
+        username: user.username,
+        email: user.email,
+        isVerified: user.isVerified,
+        fullName: user.fullName || '',
+        age: user.age || null,
+        onboardingCompleted: Boolean(user.onboardingCompleted),
+        tokens: user.tokens ?? 0,
+        role: user.role,
+        bannedNextSessionKey: user.bannedNextSessionKey || null
+      }
     });
   } catch (error) {
     console.error("Google logic failure:", error);
