@@ -11,6 +11,10 @@ const firebaseAdmin = require('../lib/firebaseAdmin');
 const verifyGate = require('../middleware/verifyGate');
 const referralService = require('../services/referralService');
 const { del } = require('../services/redis');
+const {
+  computeDaysRemaining,
+  permanentlyDeleteUser,
+} = require('../services/accountDeletionService');
 
 const ADMIN_EMAILS = new Set(
   [
@@ -33,7 +37,9 @@ const formatAuthUser = (user) => ({
   onboardingCompleted: Boolean(user.onboardingCompleted),
   tokens: user.tokens ?? 0,
   role: user.role,
-  bannedNextSessionKey: user.bannedNextSessionKey || null
+  bannedNextSessionKey: user.bannedNextSessionKey || null,
+  accountStatus: user.accountStatus || 'active',
+  deletionScheduledFor: user.deletionScheduledFor || null
 });
 
 async function buildUniqueUsername(preferred, email) {
@@ -157,6 +163,20 @@ router.post('/login', async (req, res) => {
     const isMatch = await user.comparePassword(password);
     if (!isMatch) {
       return res.status(401).json({ message: 'Invalid email or password.' });
+    }
+
+    if (user.accountStatus === 'pending_deletion') {
+      if (user.deletionScheduledFor && new Date(user.deletionScheduledFor) <= new Date()) {
+        await permanentlyDeleteUser(user._id);
+        return res.status(401).json({ message: 'Account retention window expired and data was permanently deleted.' });
+      }
+      const daysRemaining = computeDaysRemaining(user.deletionScheduledFor);
+      return res.status(403).json({
+        code: 'ACCOUNT_PENDING_DELETION',
+        message: `Your account is scheduled for deletion (${daysRemaining} days remaining). Restore it to sign in.`,
+        deletionScheduledFor: user.deletionScheduledFor,
+        daysRemaining,
+      });
     }
 
     let dirty = false;

@@ -155,6 +155,35 @@ const UserSchema = new mongoose.Schema({
   cheatStrikes: {
     type: Number,
     default: 0
+  },
+  accountStatus: {
+    type: String,
+    enum: ['active', 'pending_deletion'],
+    default: 'active',
+    index: true
+  },
+  deletionRequestedAt: {
+    type: Date,
+    default: null
+  },
+  deletionScheduledFor: {
+    type: Date,
+    default: null,
+    index: true
+  },
+  deletionReason: {
+    type: String,
+    default: '',
+    maxlength: 500
+  },
+  deletionRequestedSource: {
+    type: String,
+    enum: ['web', 'mobile', 'admin', null],
+    default: null
+  },
+  restoredAt: {
+    type: Date,
+    default: null
   }
 }, { timestamps: true });
 

@@ -239,12 +239,24 @@ require('./workers/questWorker');
 require('./workers/quizWorker');
 
 
+const { purgeExpiredPendingDeletions } = require('./services/accountDeletionService');
+
 mongoose.connect(process.env.MONGODB_URI, {
   maxPoolSize: 50,
   serverSelectionTimeoutMS: 5000,
   socketTimeoutMS: 45000,
 })
-  .then(() => logger.info('MongoDB connected'))
+  .then(() => {
+    logger.info('MongoDB connected');
+    purgeExpiredPendingDeletions().catch((err) =>
+      logger.error(err, 'Initial 90-day deletion purge error')
+    );
+    setInterval(() => {
+      purgeExpiredPendingDeletions().catch((err) =>
+        logger.error(err, 'Scheduled 90-day deletion purge error')
+      );
+    }, 6 * 60 * 60 * 1000).unref();
+  })
   .catch(err => logger.error(err, 'MongoDB connection error:'));
 
 const PORT = process.env.PORT || 5000;

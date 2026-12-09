@@ -1,13 +1,52 @@
 const express = require('express');
 const router = express.Router();
+const jwt = require('jsonwebtoken');
 const { noCache } = require('../middleware/cache');
 
 
 router.use(noCache);
 
 const User = require('../models/User');
-const { auth } = require('../middleware/auth');
+const { auth, admin } = require('../middleware/auth');
 const { del } = require('../services/redis');
+const {
+  RETENTION_DAYS,
+  formatDeletionRecord,
+  scheduleUserDeletion,
+  restoreUserAccount,
+  permanentlyDeleteUser,
+  purgeExpiredPendingDeletions,
+} = require('../services/accountDeletionService');
+
+async function resolveVerifiedUser(req) {
+  const bearer = req.header('Authorization')?.split(' ')[1];
+  if (bearer) {
+    try {
+      const decoded = jwt.verify(bearer, process.env.JWT_SECRET);
+      const user = await User.findById(decoded.id);
+      if (!user) return { errorStatus: 404, errorMessage: 'Account not found.' };
+      return { user, via: 'token' };
+    } catch {
+      return { errorStatus: 401, errorMessage: 'Session expired. Please use email and password.' };
+    }
+  }
+
+  const email = String(req.body?.email || '').trim().toLowerCase();
+  const password = String(req.body?.password || '');
+  if (!email || !password) {
+    return { errorStatus: 400, errorMessage: 'Registered email and password are required.' };
+  }
+
+  const user = await User.findOne({ email });
+  if (!user) {
+    return { errorStatus: 401, errorMessage: 'Invalid email or password.' };
+  }
+  const ok = await user.comparePassword(password);
+  if (!ok) {
+    return { errorStatus: 401, errorMessage: 'Invalid email or password.' };
+  }
+  return { user, via: 'credentials' };
+}
 
 router.get('/me', auth, async (req, res) => {
   try {
@@ -17,6 +56,188 @@ router.get('/me', auth, async (req, res) => {
     res.json(user);
   } catch (err) {
     res.status(500).json({ message: 'Server error' });
+  }
+});
+
+/**
+ * POST /api/user/request-deletion
+ * Marks an account as pending_deletion for 90 days and sends it to the admin queue.
+ */
+router.post('/request-deletion', async (req, res) => {
+  try {
+    const resolved = await resolveVerifiedUser(req);
+    if (resolved.errorStatus) {
+      return res.status(resolved.errorStatus).json({ message: resolved.errorMessage });
+    }
+
+    const { user, via } = resolved;
+    if (user.role === 'admin') {
+      return res.status(400).json({ message: 'Admin accounts cannot be scheduled for self-deletion.' });
+    }
+
+    const reason = String(req.body?.reason || '').trim();
+    const source = req.body?.source || (via === 'token' ? 'mobile' : 'web');
+
+    await scheduleUserDeletion(user, { reason, source });
+
+    res.json({
+      message: `Account scheduled for deletion. Your request has been sent to Peak Admin and your data will be permanently deleted after ${RETENTION_DAYS} days unless restored.`,
+      record: formatDeletionRecord(user),
+    });
+  } catch (err) {
+    console.error('Request deletion error:', err);
+    res.status(500).json({ message: 'Failed to schedule account deletion.' });
+  }
+});
+
+/**
+ * POST /api/user/restore-account
+ * Restores a pending_deletion account if within the 90-day retention window.
+ */
+router.post('/restore-account', async (req, res) => {
+  try {
+    const resolved = await resolveVerifiedUser(req);
+    if (resolved.errorStatus) {
+      return res.status(resolved.errorStatus).json({ message: resolved.errorMessage });
+    }
+
+    const { user } = resolved;
+    if (user.accountStatus !== 'pending_deletion') {
+      const token = jwt.sign({ id: user._id }, process.env.JWT_SECRET, { expiresIn: '7d' });
+      return res.json({
+        message: 'Your Peak account is already active.',
+        token,
+        user: {
+          id: user._id,
+          username: user.username,
+          email: user.email,
+          isVerified: user.isVerified,
+          fullName: user.fullName || '',
+          age: user.age || null,
+          onboardingCompleted: Boolean(user.onboardingCompleted),
+          tokens: user.tokens ?? 0,
+          role: user.role,
+          bannedNextSessionKey: user.bannedNextSessionKey || null,
+          accountStatus: 'active',
+        },
+      });
+    }
+
+    if (user.deletionScheduledFor && new Date(user.deletionScheduledFor) <= new Date()) {
+      await permanentlyDeleteUser(user._id);
+      return res.status(410).json({
+        message: `The ${RETENTION_DAYS}-day restore window expired and the account was permanently deleted.`,
+      });
+    }
+
+    await restoreUserAccount(user);
+    const token = jwt.sign({ id: user._id }, process.env.JWT_SECRET, { expiresIn: '7d' });
+
+    res.json({
+      message: 'Welcome back! Your Peak account and tokens have been restored.',
+      token,
+      user: {
+        id: user._id,
+        username: user.username,
+        email: user.email,
+        isVerified: user.isVerified,
+        fullName: user.fullName || '',
+        age: user.age || null,
+        onboardingCompleted: Boolean(user.onboardingCompleted),
+        tokens: user.tokens ?? 0,
+        role: user.role,
+        bannedNextSessionKey: user.bannedNextSessionKey || null,
+        accountStatus: 'active',
+      },
+    });
+  } catch (err) {
+    console.error('Restore account error:', err);
+    res.status(500).json({ message: 'Failed to restore account.' });
+  }
+});
+
+/**
+ * GET /api/user/admin/deletion-requests
+ * Lists accounts awaiting 90-day deletion for Admin review.
+ */
+router.get('/admin/deletion-requests', auth, admin, async (req, res) => {
+  try {
+    await purgeExpiredPendingDeletions();
+
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const rawLimit = parseInt(req.query.limit, 10);
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(rawLimit, 50)) : 10;
+    const skip = (page - 1) * limit;
+
+    const filter = { accountStatus: 'pending_deletion' };
+    const [users, total] = await Promise.all([
+      User.find(filter)
+        .select('username fullName email tokens accountStatus deletionRequestedAt deletionScheduledFor deletionReason deletionRequestedSource')
+        .sort({ deletionRequestedAt: -1 })
+        .skip(skip)
+        .limit(limit)
+        .lean(),
+      User.countDocuments(filter),
+    ]);
+
+    const totalPages = Math.max(1, Math.ceil(total / limit));
+
+    res.json({
+      requests: users.map(formatDeletionRecord),
+      retentionDays: RETENTION_DAYS,
+      pagination: {
+        page,
+        limit,
+        total,
+        totalPages,
+        hasMore: page < totalPages,
+      },
+    });
+  } catch (err) {
+    console.error('Admin deletion requests list error:', err);
+    res.status(500).json({ message: 'Failed to load deletion requests.' });
+  }
+});
+
+/**
+ * POST /api/user/admin/deletion-requests/:userId/restore
+ * Admin restores a pending-deletion account.
+ */
+router.post('/admin/deletion-requests/:userId/restore', auth, admin, async (req, res) => {
+  try {
+    const user = await User.findById(req.params.userId);
+    if (!user) {
+      return res.status(404).json({ message: 'User not found or already permanently deleted.' });
+    }
+    await restoreUserAccount(user);
+    res.json({
+      message: `Account for ${user.email} has been restored to active status.`,
+      record: formatDeletionRecord(user),
+    });
+  } catch (err) {
+    console.error('Admin restore account error:', err);
+    res.status(500).json({ message: 'Failed to restore account.' });
+  }
+});
+
+/**
+ * DELETE /api/user/admin/deletion-requests/:userId
+ * Admin immediately purges a pending-deletion account.
+ */
+router.delete('/admin/deletion-requests/:userId', auth, admin, async (req, res) => {
+  try {
+    const target = await User.findById(req.params.userId).select('email role');
+    if (!target) {
+      return res.status(404).json({ message: 'User not found or already deleted.' });
+    }
+    if (target.role === 'admin') {
+      return res.status(400).json({ message: 'Cannot purge an admin account.' });
+    }
+    await permanentlyDeleteUser(req.params.userId);
+    res.json({ message: `User ${target.email} permanently deleted.` });
+  } catch (err) {
+    console.error('Admin immediate purge error:', err);
+    res.status(500).json({ message: 'Failed to purge user account.' });
   }
 });
 
