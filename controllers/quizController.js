@@ -71,63 +71,84 @@ async function ensureSessionDoc(dateStr, slot) {
 }
 
 /**
- * Compute official ranking and distribute token rewards atomically once session.resultAt passes.
+ * Persist rank (and distribute rewards once per session for positive scores) across all valid entries.
  */
-async function finalizeSessionResults(sessionKey) {
-  const session = await QuizSession.findOne({ sessionKey });
-  if (!session) return null;
-  if (session.resultsFinalized && session.rewardsDistributed) {
-    return session;
-  }
-
-  // Acquire atomic lock on session finalization
-  const locked = await QuizSession.findOneAndUpdate(
-    { _id: session._id, rewardsDistributed: false },
-    { $set: { resultsFinalized: true, rewardsDistributed: true } },
-    { new: true }
-  );
-  if (!locked) {
-    return QuizSession.findOne({ sessionKey });
-  }
-
+async function syncSessionRanksAndRewards(session, allowRewardDistribution = false) {
   const validEntries = await QuizEntry.find({
-    sessionKey,
+    sessionKey: session.sessionKey,
     disqualified: false,
   }).sort({ score: -1, totalTimeMs: 1, submittedAt: 1, joinedLobbyAt: 1 });
 
   for (let idx = 0; idx < validEntries.length; idx++) {
     const entry = validEntries[idx];
     const rank = idx + 1;
-    const reward = getRewardForRank(rank);
+    const eligibleReward = entry.score > 0 ? getRewardForRank(rank) : 0;
 
+    let changed = entry.rank !== rank;
     entry.rank = rank;
-    entry.rewardTokens = reward;
 
-    if (reward > 0 && !entry.rewardCredited) {
+    if (allowRewardDistribution && eligibleReward > 0 && !entry.rewardCredited) {
+      entry.rewardTokens = eligibleReward;
       const updatedUser = await User.findByIdAndUpdate(
         entry.userId,
-        { $inc: { tokens: reward } },
+        { $inc: { tokens: eligibleReward } },
         { new: true }
       );
       if (updatedUser) {
         await TokenTransaction.create({
           userId: entry.userId,
           type: 'quiz_reward',
-          amount: reward,
+          amount: eligibleReward,
           balanceAfter: updatedUser.tokens,
           description: `Rank #${rank} reward in ${session.title}`,
           status: 'completed',
-          sessionKey,
+          sessionKey: session.sessionKey,
         });
         await del(`user:session:${entry.userId}`).catch(() => {});
       }
       entry.rewardCredited = true;
+      changed = true;
+    } else if (entry.rewardTokens === undefined || entry.rewardTokens === null) {
+      entry.rewardTokens = 0;
+      changed = true;
     }
 
-    await entry.save();
+    if (changed) {
+      await entry.save();
+    }
+  }
+}
+
+/**
+ * Compute official ranking and distribute token rewards atomically once session.resultAt passes.
+ */
+async function finalizeSessionResults(sessionKey) {
+  const session = await QuizSession.findOne({ sessionKey });
+  if (!session) return null;
+
+  if (!session.resultsFinalized || !session.rewardsDistributed) {
+    const locked = await QuizSession.findOneAndUpdate(
+      { _id: session._id, rewardsDistributed: false },
+      { $set: { resultsFinalized: true, rewardsDistributed: true } },
+      { new: true }
+    );
+    if (locked) {
+      await syncSessionRanksAndRewards(locked, true);
+      return locked;
+    }
   }
 
-  return locked;
+  // Ensure any unranked valid entries get crisp sequential ranks even if finalized earlier
+  const hasUnranked = await QuizEntry.exists({
+    sessionKey,
+    disqualified: false,
+    rank: null,
+  });
+  if (hasUnranked) {
+    await syncSessionRanksAndRewards(session, true);
+  }
+
+  return QuizSession.findOne({ sessionKey });
 }
 
 function sanitizeSessionForUser(session) {
@@ -200,7 +221,7 @@ exports.getDashboard = async (req, res) => {
       QuizEntry.countDocuments({ sessionKey: activeSessionDoc.sessionKey }),
       latestSessionDoc
         ? QuizEntry.find({ sessionKey: latestSessionDoc.sessionKey, disqualified: false })
-            .sort({ rank: 1, score: -1, totalTimeMs: 1 })
+            .sort({ score: -1, totalTimeMs: 1, submittedAt: 1, joinedLobbyAt: 1 })
             .limit(10)
             .populate('userId', 'username fullName nickname')
             .lean()
@@ -748,7 +769,7 @@ exports.getSessionResults = async (req, res) => {
 
     const [entries, totalValid, updatedMyEntry, totalParticipants] = await Promise.all([
       QuizEntry.find({ sessionKey, disqualified: false })
-        .sort({ rank: 1, score: -1, totalTimeMs: 1 })
+        .sort({ score: -1, totalTimeMs: 1, submittedAt: 1, joinedLobbyAt: 1 })
         .skip(skip)
         .limit(limit)
         .populate('userId', 'username fullName nickname')
@@ -830,7 +851,7 @@ exports.getLatestLeaderboard = async (req, res) => {
     const requestedKey = req.query.sessionKey || recentSessions[0].sessionKey;
     const targetSession = await QuizSession.findOne({ sessionKey: requestedKey });
 
-    if (targetSession && !targetSession.resultsFinalized) {
+    if (targetSession) {
       await finalizeSessionResults(targetSession.sessionKey);
     }
 
@@ -845,21 +866,29 @@ exports.getLatestLeaderboard = async (req, res) => {
       isMe: String(e.userId?._id) === String(req.user._id),
     });
 
-    const [entries, totalValid, podiumEntries, myEntry] = await Promise.all([
+    const [entries, totalValid, podiumEntries, myEntryRaw] = await Promise.all([
       QuizEntry.find({ sessionKey: requestedKey, disqualified: false })
-        .sort({ rank: 1, score: -1, totalTimeMs: 1 })
+        .sort({ score: -1, totalTimeMs: 1, submittedAt: 1, joinedLobbyAt: 1 })
         .skip(skip)
         .limit(limit)
         .populate('userId', 'username fullName nickname')
         .lean(),
       QuizEntry.countDocuments({ sessionKey: requestedKey, disqualified: false }),
       QuizEntry.find({ sessionKey: requestedKey, disqualified: false })
-        .sort({ rank: 1, score: -1, totalTimeMs: 1 })
+        .sort({ score: -1, totalTimeMs: 1, submittedAt: 1, joinedLobbyAt: 1 })
         .limit(3)
         .populate('userId', 'username fullName nickname')
         .lean(),
       QuizEntry.findOne({ sessionKey: requestedKey, userId: req.user._id }).lean(),
     ]);
+
+    let myEntry = myEntryRaw;
+    if (myEntry && !myEntry.disqualified && myEntry.rank == null) {
+      const matchedInPage = entries.findIndex((e) => String(e.userId?._id) === String(req.user._id));
+      if (matchedInPage !== -1) {
+        myEntry = { ...myEntry, rank: entries[matchedInPage].rank || skip + matchedInPage + 1 };
+      }
+    }
 
     res.json({
       session: targetSession ? sanitizeSessionForUser(targetSession) : null,
