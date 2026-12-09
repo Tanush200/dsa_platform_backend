@@ -16,6 +16,24 @@ const getRazorpayCreds = () => ({
   keySecret: process.env.RAZORPAY_KEY_SECRET || '',
 });
 
+const getSafeAppRedirect = (rawUrl) => {
+  if (typeof rawUrl === 'string' && /^(elix|exp|exps):\/\//i.test(rawUrl.trim())) {
+    return rawUrl.trim();
+  }
+  return 'elix://payment-result';
+};
+
+const verifyRazorpaySignature = (orderId, paymentId, signature, keySecret) => {
+  if (!orderId || !paymentId || !signature || !keySecret) return false;
+  const expected = crypto
+    .createHmac('sha256', keySecret)
+    .update(`${orderId}|${paymentId}`)
+    .digest('hex');
+  const a = Buffer.from(expected, 'utf8');
+  const b = Buffer.from(String(signature), 'utf8');
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+};
+
 const getPublicBackendBase = (req) => {
   if (process.env.BACKEND_PUBLIC_URL) {
     return process.env.BACKEND_PUBLIC_URL.replace(/\/+$/, '');
@@ -71,20 +89,36 @@ async function creditCompletedOrder(orderId, paymentId, signature) {
  */
 router.get('/balance', auth, async (req, res) => {
   try {
-    const [user, transactions] = await Promise.all([
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const rawLimit = parseInt(req.query.limit, 10);
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(rawLimit, 50)) : 10;
+    const skip = (page - 1) * limit;
+
+    const filter = { userId: req.user._id, status: 'completed' };
+    const [user, transactions, total] = await Promise.all([
       User.findById(req.user._id).select('tokens fullName email'),
-      TokenTransaction.find({ userId: req.user._id, status: 'completed' })
+      TokenTransaction.find(filter)
         .sort({ createdAt: -1 })
-        .limit(30)
+        .skip(skip)
+        .limit(limit)
         .lean(),
+      TokenTransaction.countDocuments(filter),
     ]);
 
     const { keyId, keySecret } = getRazorpayCreds();
+    const totalPages = Math.max(1, Math.ceil(total / limit));
 
     res.json({
       tokens: user?.tokens ?? 0,
       packs: TOKEN_PACKS,
       transactions,
+      pagination: {
+        page,
+        limit,
+        total,
+        totalPages,
+        hasMore: page < totalPages,
+      },
       razorpayConfigured: Boolean(keyId && keySecret),
     });
   } catch (err) {
@@ -94,28 +128,41 @@ router.get('/balance', auth, async (req, res) => {
 
 /**
  * POST /api/wallet/create-order
- * Minimum ₹9 top-up => 100 tokens.
+ * Fixed packs only; minimum ₹9 top-up => 100 tokens.
  */
+const MIN_TOPUP_INR = 9;
+
 router.post('/create-order', auth, async (req, res) => {
   try {
     const { packId, amountInr: rawAmount } = req.body;
-    let selectedPack = TOKEN_PACKS.find((p) => p.id === packId);
 
-    if (!selectedPack && rawAmount !== undefined) {
-      const parsed = Number(rawAmount);
-      if (!Number.isFinite(parsed) || parsed < 9) {
-        return res.status(400).json({ message: 'Minimum top-up is ₹9 (100 tokens).' });
-      }
-      selectedPack = {
-        id: 'custom',
-        amountInr: Math.floor(parsed),
-        tokens: Math.floor((Math.floor(parsed) / 9) * 100),
-        label: `Custom ₹${Math.floor(parsed)} Top-Up`,
-      };
+    if (rawAmount !== undefined && Number(rawAmount) < MIN_TOPUP_INR) {
+      return res.status(400).json({
+        code: 'BELOW_MIN_TOPUP',
+        message: `Minimum top-up is ₹${MIN_TOPUP_INR} (100 tokens). Users cannot top up below ₹${MIN_TOPUP_INR}.`,
+      });
     }
 
+    if (rawAmount !== undefined && !packId) {
+      return res.status(400).json({
+        code: 'CUSTOM_TOPUP_DISABLED',
+        message: `Custom amount top-up is disabled. Please choose a token pack (minimum ₹${MIN_TOPUP_INR}).`,
+      });
+    }
+
+    const selectedPack = TOKEN_PACKS.find((p) => p.id === packId);
     if (!selectedPack) {
-      selectedPack = TOKEN_PACKS[0];
+      return res.status(400).json({
+        code: 'INVALID_PACK',
+        message: `Please select a valid token pack (minimum ₹${MIN_TOPUP_INR}).`,
+      });
+    }
+
+    if (selectedPack.amountInr < MIN_TOPUP_INR) {
+      return res.status(400).json({
+        code: 'BELOW_MIN_TOPUP',
+        message: `Minimum top-up is ₹${MIN_TOPUP_INR} (100 tokens).`,
+      });
     }
 
     const { keyId, keySecret } = getRazorpayCreds();
@@ -164,6 +211,7 @@ router.post('/create-order', auth, async (req, res) => {
     });
 
     const backendBase = getPublicBackendBase(req);
+    const appRedirect = getSafeAppRedirect(req.body?.redirectUri);
 
     res.json({
       orderId: order.id,
@@ -172,7 +220,7 @@ router.post('/create-order', auth, async (req, res) => {
       keyId,
       tokens: selectedPack.tokens,
       amountInr: selectedPack.amountInr,
-      checkoutUrl: `${backendBase}/api/wallet/checkout/${order.id}`,
+      checkoutUrl: `${backendBase}/api/wallet/checkout/${order.id}?redirect=${encodeURIComponent(appRedirect)}`,
     });
   } catch (err) {
     console.error('Razorpay create-order error:', err.response?.data || err.message);
@@ -195,7 +243,14 @@ router.get('/checkout/:orderId', async (req, res) => {
     const user = await User.findById(tx.userId).select('email fullName username');
     const { keyId } = getRazorpayCreds();
     const backendBase = getPublicBackendBase(req);
+    const appRedirect = getSafeAppRedirect(req.query.redirect);
     const amountPaise = (tx.amountInr || 9) * 100;
+
+    // Allow Razorpay Checkout JS + iframe + inline handler despite global helmet() CSP
+    res.setHeader(
+      'Content-Security-Policy',
+      "default-src 'self' https://*.razorpay.com; script-src 'self' 'unsafe-inline' https://checkout.razorpay.com https://*.razorpay.com; frame-src 'self' https://api.razorpay.com https://checkout.razorpay.com https://*.razorpay.com; connect-src 'self' https://api.razorpay.com https://lumberjack.razorpay.com https://*.razorpay.com; img-src 'self' data: https:; style-src 'self' 'unsafe-inline' https:;"
+    );
 
     const html = `<!DOCTYPE html>
 <html lang="en">
@@ -224,6 +279,10 @@ router.get('/checkout/:orderId', async (req, res) => {
       width: 100%; background: #C8F2E4; color: #003B2F; border: none; border-radius: 14px;
       padding: 15px; font-size: 15px; font-weight: 900; cursor: pointer;
     }
+    .cancelLink {
+      display: inline-block; margin-top: 14px; color: #C8F2E4; font-size: 12px;
+      font-weight: 700; text-decoration: underline;
+    }
   </style>
 </head>
 <body>
@@ -233,15 +292,22 @@ router.get('/checkout/:orderId', async (req, res) => {
     <p>Total Payable: ₹${tx.amountInr} INR</p>
     <button id="payBtn">Pay ₹${tx.amountInr} with Razorpay</button>
     <p id="statusMsg" style="margin-top:14px;font-size:12px;"></p>
+    <a class="cancelLink" href=${JSON.stringify(`${appRedirect}?status=cancelled`)}>Return to Peak App</a>
   </div>
   <script>
+    var appRedirect = ${JSON.stringify(appRedirect)};
+    var sep = appRedirect.indexOf('?') === -1 ? '?' : '&';
     function launchCheckout() {
+      if (typeof Razorpay === 'undefined') {
+        document.getElementById('statusMsg').innerText = 'Unable to load Razorpay SDK. Check network connection.';
+        return;
+      }
       var options = {
         key: ${JSON.stringify(keyId)},
         amount: ${amountPaise},
         currency: "INR",
         name: "Peak",
-        description: ${JSON.stringify(`${tx.amount} Quiz Tokens`)},
+        description: ${JSON.stringify(`${tx.amount} Peak Tokens`)},
         order_id: ${JSON.stringify(orderId)},
         prefill: {
           name: ${JSON.stringify(user?.fullName || user?.username || '')},
@@ -258,13 +324,13 @@ router.get('/checkout/:orderId', async (req, res) => {
           .then(function(r) { return r.json(); })
           .then(function(data) {
             if (data.success) {
-              window.location.href = 'elix://payment-result?status=success&orderId=' + encodeURIComponent(${JSON.stringify(orderId)}) + '&tokens=' + encodeURIComponent(data.tokens);
+              window.location.href = appRedirect + sep + 'status=success&orderId=' + encodeURIComponent(${JSON.stringify(orderId)}) + '&tokens=' + encodeURIComponent(data.tokens);
             } else {
-              window.location.href = 'elix://payment-result?status=failed';
+              window.location.href = appRedirect + sep + 'status=failed';
             }
           })
           .catch(function() {
-            window.location.href = 'elix://payment-result?status=failed';
+            window.location.href = appRedirect + sep + 'status=failed';
           });
         },
         modal: {
@@ -301,12 +367,7 @@ router.post('/verify-callback', async (req, res) => {
       return res.status(400).json({ success: false, message: 'Missing Razorpay payload' });
     }
 
-    const expected = crypto
-      .createHmac('sha256', keySecret)
-      .update(`${razorpay_order_id}|${razorpay_payment_id}`)
-      .digest('hex');
-
-    if (expected !== razorpay_signature) {
+    if (!verifyRazorpaySignature(razorpay_order_id, razorpay_payment_id, razorpay_signature, keySecret)) {
       return res.status(400).json({ success: false, message: 'Invalid payment signature' });
     }
 
@@ -331,12 +392,7 @@ router.post('/verify-payment', auth, async (req, res) => {
       return res.status(400).json({ message: 'Missing Razorpay verification fields' });
     }
 
-    const expected = crypto
-      .createHmac('sha256', keySecret)
-      .update(`${razorpay_order_id}|${razorpay_payment_id}`)
-      .digest('hex');
-
-    if (expected !== razorpay_signature) {
+    if (!verifyRazorpaySignature(razorpay_order_id, razorpay_payment_id, razorpay_signature, keySecret)) {
       return res.status(400).json({ message: 'Invalid payment signature' });
     }
 
@@ -351,14 +407,42 @@ router.post('/verify-payment', auth, async (req, res) => {
 
 /**
  * GET /api/wallet/order-status/:orderId
+ * Reconciles pending orders directly with Razorpay Orders API if callback didn't finish.
  */
 router.get('/order-status/:orderId', auth, async (req, res) => {
   try {
-    const tx = await TokenTransaction.findOne({
-      razorpayOrderId: req.params.orderId,
+    const { orderId } = req.params;
+    let tx = await TokenTransaction.findOne({
+      razorpayOrderId: orderId,
       userId: req.user._id,
     }).lean();
     if (!tx) return res.status(404).json({ message: 'Order not found' });
+
+    if (tx.status === 'pending') {
+      const { keyId, keySecret } = getRazorpayCreds();
+      if (keyId && keySecret) {
+        try {
+          const authHeader = Buffer.from(`${keyId}:${keySecret}`).toString('base64');
+          const rzpPayments = await axios.get(
+            `https://api.razorpay.com/v1/orders/${encodeURIComponent(orderId)}/payments`,
+            { headers: { Authorization: `Basic ${authHeader}` } }
+          );
+          const captured = (rzpPayments.data?.items || []).find(
+            (p) => p.status === 'captured'
+          );
+          if (captured) {
+            await creditCompletedOrder(orderId, captured.id, 'server_reconciled');
+            tx = await TokenTransaction.findOne({
+              razorpayOrderId: orderId,
+              userId: req.user._id,
+            }).lean();
+          }
+        } catch (syncErr) {
+          console.error('Razorpay order-status sync error:', syncErr.message);
+        }
+      }
+    }
+
     const user = await User.findById(req.user._id).select('tokens').lean();
     res.json({ status: tx.status, tokens: user?.tokens ?? 0, added: tx.amount });
   } catch (err) {

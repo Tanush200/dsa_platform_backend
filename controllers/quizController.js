@@ -158,6 +158,26 @@ const PRIZE_TABLE = [
   { label: '31st – 100th', tokens: 25 },
 ];
 
+function parsePagination(query, defaultLimit = 20, maxLimit = 100) {
+  const page = Math.max(1, parseInt(query?.page, 10) || 1);
+  const rawLimit = parseInt(query?.limit, 10);
+  const limit = Number.isFinite(rawLimit)
+    ? Math.max(1, Math.min(rawLimit, maxLimit))
+    : defaultLimit;
+  return { page, limit, skip: (page - 1) * limit };
+}
+
+function buildPaginationMeta(total, page, limit) {
+  const totalPages = Math.max(1, Math.ceil(total / limit));
+  return {
+    page,
+    limit,
+    total,
+    totalPages,
+    hasMore: page < totalPages,
+  };
+}
+
 exports.getDashboard = async (req, res) => {
   try {
     const now = new Date();
@@ -620,12 +640,16 @@ exports.getSessionResults = async (req, res) => {
       session = await finalizeSessionResults(sessionKey);
     }
 
-    const [entries, updatedMyEntry, totalParticipants] = await Promise.all([
+    const { page, limit, skip } = parsePagination(req.query, 20, 100);
+
+    const [entries, totalValid, updatedMyEntry, totalParticipants] = await Promise.all([
       QuizEntry.find({ sessionKey, disqualified: false })
         .sort({ rank: 1, score: -1, totalTimeMs: 1 })
-        .limit(100)
+        .skip(skip)
+        .limit(limit)
         .populate('userId', 'username fullName nickname')
         .lean(),
+      QuizEntry.countDocuments({ sessionKey, disqualified: false }),
       QuizEntry.findOne({ sessionKey, userId: req.user._id }).lean(),
       QuizEntry.countDocuments({ sessionKey }),
     ]);
@@ -636,9 +660,10 @@ exports.getSessionResults = async (req, res) => {
       resultAt: session.resultAt,
       session: sanitizeSessionForUser(session),
       totalParticipants,
+      pagination: buildPaginationMeta(totalValid, page, limit),
       myEntry: updatedMyEntry || null,
       leaderboard: entries.map((e, i) => ({
-        rank: e.rank || i + 1,
+        rank: e.rank || skip + i + 1,
         userId: e.userId?._id,
         name: e.userId?.fullName || e.userId?.nickname || e.userId?.username || 'Player',
         score: e.score,
@@ -660,16 +685,18 @@ exports.getLatestLeaderboard = async (req, res) => {
     const now = new Date();
     const recentSessions = await QuizSession.find({ resultAt: { $lte: now } })
       .sort({ resultAt: -1 })
-      .limit(10)
+      .limit(12)
       .lean();
 
     if (recentSessions.length === 0) {
       return res.json({
         session: null,
         leaderboard: [],
+        podium: [],
         myEntry: null,
         recentSessions: [],
         prizeTable: PRIZE_TABLE,
+        pagination: buildPaginationMeta(0, 1, 20),
       });
     }
 
@@ -680,10 +707,28 @@ exports.getLatestLeaderboard = async (req, res) => {
       await finalizeSessionResults(targetSession.sessionKey);
     }
 
-    const [entries, myEntry] = await Promise.all([
+    const { page, limit, skip } = parsePagination(req.query, 20, 100);
+    const mapEntry = (e, idxBase) => ({
+      rank: e.rank || idxBase,
+      name: e.userId?.fullName || e.userId?.nickname || e.userId?.username || 'Player',
+      score: e.score,
+      correctCount: e.correctCount,
+      totalTimeMs: e.totalTimeMs,
+      rewardTokens: e.rewardTokens || 0,
+      isMe: String(e.userId?._id) === String(req.user._id),
+    });
+
+    const [entries, totalValid, podiumEntries, myEntry] = await Promise.all([
       QuizEntry.find({ sessionKey: requestedKey, disqualified: false })
         .sort({ rank: 1, score: -1, totalTimeMs: 1 })
-        .limit(100)
+        .skip(skip)
+        .limit(limit)
+        .populate('userId', 'username fullName nickname')
+        .lean(),
+      QuizEntry.countDocuments({ sessionKey: requestedKey, disqualified: false }),
+      QuizEntry.find({ sessionKey: requestedKey, disqualified: false })
+        .sort({ rank: 1, score: -1, totalTimeMs: 1 })
+        .limit(3)
         .populate('userId', 'username fullName nickname')
         .lean(),
       QuizEntry.findOne({ sessionKey: requestedKey, userId: req.user._id }).lean(),
@@ -699,15 +744,9 @@ exports.getLatestLeaderboard = async (req, res) => {
         dateStr: s.dateStr,
         slot: s.slot,
       })),
-      leaderboard: entries.map((e, i) => ({
-        rank: e.rank || i + 1,
-        name: e.userId?.fullName || e.userId?.nickname || e.userId?.username || 'Player',
-        score: e.score,
-        correctCount: e.correctCount,
-        totalTimeMs: e.totalTimeMs,
-        rewardTokens: e.rewardTokens || 0,
-        isMe: String(e.userId?._id) === String(req.user._id),
-      })),
+      podium: podiumEntries.map((e, i) => mapEntry(e, i + 1)),
+      leaderboard: entries.map((e, i) => mapEntry(e, skip + i + 1)),
+      pagination: buildPaginationMeta(totalValid, page, limit),
     });
   } catch (err) {
     console.error('getLatestLeaderboard error:', err);
@@ -718,8 +757,28 @@ exports.getLatestLeaderboard = async (req, res) => {
 exports.getGkNotes = async (req, res) => {
   try {
     await ensureDefaultGkNotes();
-    const notes = await GkNote.find({ active: true }).sort({ createdAt: -1 }).lean();
-    res.json({ notes });
+    const category = req.query.category && req.query.category !== 'All'
+      ? String(req.query.category)
+      : null;
+    const filter = { active: true, ...(category ? { category } : {}) };
+    const hasPaginationQuery = req.query.page !== undefined || req.query.limit !== undefined;
+    const { page, limit, skip } = parsePagination(
+      req.query,
+      hasPaginationQuery ? 10 : 100,
+      100
+    );
+
+    const [notes, total, categories] = await Promise.all([
+      GkNote.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit).lean(),
+      GkNote.countDocuments(filter),
+      GkNote.distinct('category', { active: true }),
+    ]);
+
+    res.json({
+      notes,
+      categories,
+      pagination: buildPaginationMeta(total, page, limit),
+    });
   } catch (err) {
     res.status(500).json({ message: 'Failed to load GK notes' });
   }
@@ -729,10 +788,15 @@ exports.getGkNotes = async (req, res) => {
 
 exports.adminListSessions = async (req, res) => {
   try {
-    const sessions = await QuizSession.find({})
-      .sort({ startTime: -1 })
-      .limit(30)
-      .lean();
+    const { page, limit, skip } = parsePagination(req.query, 10, 50);
+    const [sessions, total] = await Promise.all([
+      QuizSession.find({})
+        .sort({ startTime: -1 })
+        .skip(skip)
+        .limit(limit)
+        .lean(),
+      QuizSession.countDocuments({}),
+    ]);
 
     const keys = sessions.map((s) => s.sessionKey);
     const counts = await QuizEntry.aggregate([
@@ -746,6 +810,7 @@ exports.adminListSessions = async (req, res) => {
         ...sanitizeSessionForUser(s),
         participantCount: countMap[s.sessionKey] || 0,
       })),
+      pagination: buildPaginationMeta(total, page, limit),
     });
   } catch (err) {
     res.status(500).json({ message: 'Failed to list scheduled quiz sessions' });

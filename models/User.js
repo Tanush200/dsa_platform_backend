@@ -42,7 +42,6 @@ const UserSchema = new mongoose.Schema({
   },
   nickname: {
     type: String,
-    default: null,
     sparse: true,
     unique: true,
     index: true
@@ -160,6 +159,9 @@ const UserSchema = new mongoose.Schema({
 }, { timestamps: true });
 
 UserSchema.pre('save', async function () {
+  if (this.nickname === null || this.nickname === '') {
+    this.nickname = undefined;
+  }
   if (this.isModified('password') && this.password) {
     this.password = await bcrypt.hash(this.password, 10);
   }

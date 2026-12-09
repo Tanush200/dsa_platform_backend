@@ -236,7 +236,7 @@ router.post('/google-login', async (req, res) => {
         isVerified: true,
         role: isAdminEmail(normalizedEmail) ? 'admin' : 'student',
         firebaseUid: uid,
-        nickname: name || "",
+        ...(name ? { nickname: name } : {}),
         fullName: name || "",
         tokens: 50,
         loginBonusClaimed: true
