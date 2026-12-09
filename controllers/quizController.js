@@ -336,20 +336,11 @@ exports.joinSession = async (req, res) => {
         return res.status(400).json({
           code: 'INSUFFICIENT_TOKENS',
           message: `You need ${fee} tokens to join, or watch an ad for free entry.`,
+          tokens: user.tokens ?? 0,
         });
       }
       tokensSpent = fee;
       user.tokens = updatedUser.tokens;
-
-      await TokenTransaction.create({
-        userId: user._id,
-        type: 'quiz_entry',
-        amount: -fee,
-        balanceAfter: updatedUser.tokens,
-        description: `Joined ${session.title}`,
-        status: 'completed',
-        sessionKey: session.sessionKey,
-      });
       await del(`user:session:${user._id}`).catch(() => {});
     } else if (resolvedMethod === 'ad') {
       if (!adVerified) {
@@ -359,15 +350,38 @@ exports.joinSession = async (req, res) => {
       return res.status(400).json({ message: 'entryMethod must be "tokens" or "ad"' });
     }
 
-    const entry = await QuizEntry.create({
-      sessionId: session._id,
-      sessionKey: session.sessionKey,
-      userId: user._id,
-      entryMethod: resolvedMethod,
-      tokensSpent,
-      adVerified: resolvedMethod === 'ad',
-      joinedLobbyAt: now,
-    });
+    let entry;
+    try {
+      entry = await QuizEntry.create({
+        sessionId: session._id,
+        sessionKey: session.sessionKey,
+        userId: user._id,
+        entryMethod: resolvedMethod,
+        tokensSpent,
+        adVerified: resolvedMethod === 'ad',
+        joinedLobbyAt: now,
+      });
+
+      if (resolvedMethod === 'tokens' && tokensSpent > 0) {
+        await TokenTransaction.create({
+          userId: user._id,
+          type: 'quiz_entry',
+          amount: -tokensSpent,
+          balanceAfter: user.tokens,
+          description: `Joined ${session.title}`,
+          status: 'completed',
+          sessionKey: session.sessionKey,
+        }).catch((txErr) => {
+          console.error('quiz_entry TokenTransaction warning:', txErr.message);
+        });
+      }
+    } catch (entryErr) {
+      if (resolvedMethod === 'tokens' && tokensSpent > 0) {
+        await User.findByIdAndUpdate(user._id, { $inc: { tokens: tokensSpent } }).catch(() => {});
+        await del(`user:session:${user._id}`).catch(() => {});
+      }
+      throw entryErr;
+    }
 
     const lobbyCount = await QuizEntry.countDocuments({ sessionKey: session.sessionKey });
 

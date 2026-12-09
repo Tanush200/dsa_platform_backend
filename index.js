@@ -289,6 +289,7 @@ require('./workers/quizWorker');
 
 
 const { purgeExpiredPendingDeletions } = require('./services/accountDeletionService');
+const TokenTransaction = require('./models/TokenTransaction');
 
 mongoose.connect(process.env.MONGODB_URI, {
   maxPoolSize: 50,
@@ -297,6 +298,9 @@ mongoose.connect(process.env.MONGODB_URI, {
 })
   .then(() => {
     logger.info('MongoDB connected');
+    TokenTransaction.ensurePlayTokenPartialIndex().catch((err) =>
+      logger.error(err, 'TokenTransaction index sync error')
+    );
     purgeExpiredPendingDeletions().catch((err) =>
       logger.error(err, 'Initial 90-day deletion purge error')
     );
