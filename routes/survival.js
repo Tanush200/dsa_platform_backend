@@ -8,22 +8,35 @@ const DuelProfile = require('../models/DuelProfile');
 const { setCache, noCache } = require('../middleware/cache');
 
 
+const ALLOWED_DOMAINS = new Set(['cs', 'aptitude', 'gk', 'ece', 'me', 'ce', 'upsc']);
+const resolveDomain = (raw) => {
+    const val = String(raw || 'cs').trim().toLowerCase();
+    return ALLOWED_DOMAINS.has(val) ? val : 'cs';
+};
+
 router.get('/questions', [auth, verifyGate, setCache(600)], async (req, res) => {
     try {
-        const page = parseInt(req.query.page) || 1;
-        const limit = parseInt(req.query.limit) || 50;
+        const isAdmin = req.user.role === 'admin';
+        const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+        const rawLimit = parseInt(req.query.limit, 10);
+        const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(rawLimit, 50)) : 50;
         const skip = (page - 1) * limit;
 
+        const domainFilter = req.query.domain ? resolveDomain(req.query.domain) : null;
         const query = {
-            ...(req.query.domain && { domain: req.query.domain }),
-            ...(req.user.role !== 'admin' && { active: true })
+            ...(domainFilter && { domain: domainFilter }),
+            ...(!isAdmin && { active: true })
         };
 
         const total = await SurvivalQuestion.countDocuments(query);
-        const questions = await SurvivalQuestion.find(query)
+        let qFind = SurvivalQuestion.find(query)
             .sort({ createdAt: -1 })
             .skip(skip)
             .limit(limit);
+        if (!isAdmin) {
+            qFind = qFind.select('-correctAnswer -explanation');
+        }
+        const questions = await qFind.lean();
 
         res.json({
             questions,
@@ -40,7 +53,22 @@ router.get('/questions', [auth, verifyGate, setCache(600)], async (req, res) => 
 
 router.post('/questions', [auth, verifyGate, admin], async (req, res) => {
     try {
-        const question = new SurvivalQuestion(req.body);
+        const {
+            questionText, codeSnippet, options, correctAnswer,
+            type, difficulty, points, domain, explanation, active
+        } = req.body;
+        const question = new SurvivalQuestion({
+            questionText,
+            codeSnippet,
+            options,
+            correctAnswer,
+            type,
+            difficulty,
+            points,
+            domain: resolveDomain(domain),
+            explanation,
+            active
+        });
         await question.save();
         res.status(201).json(question);
     } catch (err) {
@@ -84,8 +112,13 @@ router.get('/duel/:id', auth, verifyGate, async (req, res) => {
     try {
         const duel = await SurvivalDuel.findById(req.params.id)
             .populate('players.user', 'username')
-            .populate('winner', 'username');
+            .populate('winner', 'username')
+            .lean();
         if (!duel) return res.status(404).json({ message: 'Duel not found' });
+        const isParticipant = duel.players?.some(p => String(p.user?._id || p.user) === String(req.user.id));
+        if (req.user.role !== 'admin' && !isParticipant && duel.status !== 'finished') {
+            return res.status(403).json({ message: 'Access denied to active survival duel.' });
+        }
         res.json(duel);
     } catch (err) {
         console.error(err);
@@ -96,10 +129,11 @@ router.get('/duel/:id', auth, verifyGate, async (req, res) => {
 
 router.get('/leaderboard', [auth, setCache(300)], async (req, res) => {
     try {
-        const page = parseInt(req.query.page) || 1;
-        const limit = parseInt(req.query.limit) || 20;
+        const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+        const rawLimit = parseInt(req.query.limit, 10);
+        const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(rawLimit, 50)) : 20;
         const skip = (page - 1) * limit;
-        const domain = req.query.domain || 'cs';
+        const domain = resolveDomain(req.query.domain);
 
         let total, topRaw;
 
@@ -157,7 +191,7 @@ router.get('/leaderboard', [auth, setCache(300)], async (req, res) => {
 
 router.get('/my-profile', [auth, verifyGate, noCache], async (req, res) => {
     try {
-        const domain = req.query.domain || 'cs';
+        const domain = resolveDomain(req.query.domain);
         let profile = await DuelProfile.findOne({ user: req.user.id })
             .select('-survivalSeenQuestions -domainStats.cs.seenQuestions -domainStats.aptitude.seenQuestions -domainStats.gk.seenQuestions -domainStats.ece.seenQuestions -domainStats.me.seenQuestions -domainStats.ce.seenQuestions -domainStats.upsc.seenQuestions')
             .lean();

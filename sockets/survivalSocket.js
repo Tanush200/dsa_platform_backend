@@ -771,16 +771,19 @@ module.exports = function attachSurvivalSocket(io) {
             const jwt = require('jsonwebtoken');
             const secret = process.env.JWT_SECRET;
             if (!secret) return next(new Error('Internal Security Error: Missing Key'));
-            const decoded = jwt.verify(token, secret);
+            const decoded = jwt.verify(token, secret, { algorithms: ['HS256'] });
 
             if (decoded.type !== 'socket_admission') {
                 return next(new Error('Invalid token type for socket access'));
             }
 
             const User = require('../models/User');
-            const user = await User.findById(decoded.id);
+            const user = await User.findById(decoded.id).select('_id isVerified accountStatus');
             if (!user) return next(new Error('User identity not found in registry'));
             if (!user.isVerified) return next(new Error('Identity verification required'));
+            if (user.accountStatus === 'pending_deletion') {
+                return next(new Error('Account is pending deletion'));
+            }
 
             socket.userId = decoded.id;
             socket.username = decoded.username;
@@ -856,7 +859,8 @@ module.exports = function attachSurvivalSocket(io) {
             }
         });
 
-        socket.on('survival:reconnect', async ({ roomId }) => {
+        socket.on('survival:reconnect', async ({ roomId } = {}) => {
+            if (typeof roomId !== 'string' || !roomId.trim() || roomId.length > 128) return;
             const duel = await getJson(REDIS_DUEL_PREFIX + roomId);
             if (!duel) return;
             const uid = String(socket.userId);
@@ -909,9 +913,9 @@ module.exports = function attachSurvivalSocket(io) {
             }
         });
 
-        socket.on('survival:answer', async ({ roomId, selectedOptionIndex }) => {
-            if (!roomId || typeof selectedOptionIndex !== 'number') return;
-            if (selectedOptionIndex < 0 || selectedOptionIndex > 3) return;
+        socket.on('survival:answer', async ({ roomId, selectedOptionIndex } = {}) => {
+            if (typeof roomId !== 'string' || !roomId || typeof selectedOptionIndex !== 'number') return;
+            if (!Number.isInteger(selectedOptionIndex) || selectedOptionIndex < 0 || selectedOptionIndex > 3) return;
             await evaluateAnswer(roomId, socket.userId, selectedOptionIndex, io);
         });
 

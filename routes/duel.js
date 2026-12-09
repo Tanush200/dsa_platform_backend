@@ -10,6 +10,31 @@ const { recordSolve } = require('../services/userActivityService');
 
 const { v4: uuidv4 } = require('uuid');
 const { runAllTestCases } = require('../services/judge0');
+const { getJson, setJson, del } = require('../services/redis');
+
+function sanitizeDuelProblemForPlayer(problem, isAdmin) {
+    if (!problem) return problem;
+    const obj = typeof problem.toObject === 'function' ? problem.toObject() : { ...problem };
+    if (!isAdmin) {
+        obj.testCases = (obj.testCases || []).filter(tc => !tc.isHidden);
+        delete obj.wrapperCode;
+    }
+    return obj;
+}
+
+const DUEL_PROBLEM_FIELDS = [
+    'title', 'description', 'difficulty', 'tags', 'supportedModes',
+    'starterCode', 'wrapperCode', 'buggyCode', 'reverseOutput',
+    'testCases', 'active', 'timeLimitMs', 'memoryLimitMb'
+];
+
+function pickAllowedFields(body, allowed) {
+    const out = {};
+    for (const k of allowed) {
+        if (body && body[k] !== undefined) out[k] = body[k];
+    }
+    return out;
+}
 
 async function getOrCreateProfile(userId) {
     let profile = await DuelProfile.findOne({ user: userId });
@@ -87,9 +112,10 @@ router.get('/history', auth, async (req, res) => {
 
 router.get('/problems/all', auth, async (req, res) => {
     try {
-        const filter = req.user.role === 'admin' ? {} : { active: true };
-        const problems = await DuelProblem.find(filter).sort({ createdAt: -1 });
-        res.json(problems);
+        const isAdmin = req.user.role === 'admin';
+        const filter = isAdmin ? {} : { active: true };
+        const problems = await DuelProblem.find(filter).sort({ createdAt: -1 }).lean();
+        res.json(problems.map(p => sanitizeDuelProblemForPlayer(p, isAdmin)));
     } catch (err) {
         console.log(err);
         return res.status(500).json({ message: 'Server error' });
@@ -99,9 +125,13 @@ router.get('/problems/all', auth, async (req, res) => {
 
 router.get('/problems/:problemId', auth, async (req, res) => {
     try {
-        const problem = await DuelProblem.findById(req.params.problemId);
+        const isAdmin = req.user.role === 'admin';
+        const problem = await DuelProblem.findById(req.params.problemId).lean();
         if (!problem) return res.status(404).json({ message: 'Problem not found' });
-        res.json(problem);
+        if (!isAdmin && !problem.active) {
+            return res.status(404).json({ message: 'Problem not found' });
+        }
+        res.json(sanitizeDuelProblemForPlayer(problem, isAdmin));
     } catch (err) {
         console.log(err);
         return res.status(500).json({ message: 'Server error' });
@@ -111,7 +141,7 @@ router.get('/problems/:problemId', auth, async (req, res) => {
 
 router.post('/problems', [auth, admin], async (req, res) => {
     try {
-        const problem = new DuelProblem(req.body);
+        const problem = new DuelProblem(pickAllowedFields(req.body, DUEL_PROBLEM_FIELDS));
         await problem.save();
         res.status(201).json(problem);
     } catch (err) {
@@ -125,7 +155,7 @@ router.put('/problems/:problemId', [auth, admin], async (req, res) => {
     try {
         const problem = await DuelProblem.findByIdAndUpdate(
             req.params.problemId,
-            req.body,
+            pickAllowedFields(req.body, DUEL_PROBLEM_FIELDS),
             { new: true, runValidators: true }
         );
         if (!problem) return res.status(404).json({ message: 'Problem not found' });
@@ -200,11 +230,22 @@ router.delete('/problems/:problemId/testcases/:tcId', [auth, admin], async (req,
 
 router.get('/:id', auth, verifyGate, async (req, res) => {
     try {
+        const isAdmin = req.user.role === 'admin';
         const duel = await Duel.findById(req.params.id)
             .populate('players', 'username')
             .populate('winner', 'username')
-            .populate('problem');
+            .populate('problem')
+            .lean();
         if (!duel) return res.status(404).json({ message: 'Duel not found' });
+
+        const isParticipant = duel.players?.some(p => String(p._id || p) === String(req.user.id));
+        if (!isAdmin && !isParticipant && duel.status !== 'finished') {
+            return res.status(403).json({ message: 'Access denied to active duel session.' });
+        }
+
+        if (duel.problem) {
+            duel.problem = sanitizeDuelProblemForPlayer(duel.problem, isAdmin);
+        }
         res.json(duel);
     } catch (err) {
         console.log(err);
@@ -216,14 +257,17 @@ router.get('/:id', auth, verifyGate, async (req, res) => {
 router.post('/:id/run', auth, verifyGate, async (req, res) => {
     try {
         const { code, language } = req.body;
-        if (!code || !language) {
+        if (typeof code !== 'string' || !code || typeof language !== 'string' || !language) {
             return res.status(400).json({ message: 'code and language are required' });
+        }
+        if (code.length > 50000) {
+            return res.status(400).json({ message: 'Code exceeds maximum allowed size' });
         }
         const duel = await Duel.findById(req.params.id).populate('problem').lean();
         if (!duel) return res.status(404).json({ message: 'Duel not found' });
         if (duel.status !== 'active') return res.status(400).json({ message: 'Duel is not active' });
 
-        const playerId = req.user.id;
+        const playerId = String(req.user.id);
         if (!duel.players.map(p => p.toString()).includes(playerId)) {
             return res.status(403).json({ message: 'You are not a player in this duel' });
         }
@@ -240,12 +284,28 @@ router.post('/:id/run', auth, verifyGate, async (req, res) => {
             testCases: duel.problem.testCases
         });
 
+        if (judgeResult.passed) {
+            await setJson(
+                `duel:verified:${req.params.id}:${playerId}`,
+                {
+                    passed: true,
+                    avgTimeMs: judgeResult.avgTimeMs || 0,
+                    verifiedAt: Date.now()
+                },
+                300
+            ).catch(() => {});
+        }
+
         res.json({
             passed: judgeResult.passed,
             passedCount: judgeResult.passedCount,
             totalCount: judgeResult.totalCount,
             avgTimeMs: judgeResult.avgTimeMs,
-            results: judgeResult.results
+            results: (judgeResult.results || []).map((r) =>
+                r.isHidden
+                    ? { isHidden: true, passed: r.passed, statusDesc: r.statusDesc, timeMs: r.timeMs }
+                    : r
+            )
         });
     } catch (err) {
         console.log(err);
@@ -256,11 +316,11 @@ router.post('/:id/run', auth, verifyGate, async (req, res) => {
 
 router.post('/:id/submit', auth, verifyGate, async (req, res) => {
     try {
-        const duel = await Duel.findById(req.params.id);
+        const duel = await Duel.findById(req.params.id).populate('problem');
         if (!duel) return res.status(404).json({ message: 'Duel not found' });
         if (duel.status !== 'active') return res.status(400).json({ message: 'Duel is not active' });
 
-        const playerId = req.user.id;
+        const playerId = String(req.user.id);
         if (!duel.players.map(p => p.toString()).includes(playerId)) {
             return res.status(403).json({ message: 'You are not a player in this duel' });
         }
@@ -268,23 +328,52 @@ router.post('/:id/submit', auth, verifyGate, async (req, res) => {
         const existing = duel.submissions.find(s => s.user.toString() === playerId && s.passed);
         if (existing) return res.status(400).json({ message: 'You have already submitted' });
 
+        const verifyKey = `duel:verified:${req.params.id}:${playerId}`;
+        let verifiedRun = await getJson(verifyKey).catch(() => null);
+
+        // If client sent raw code instead of running /run first, verify directly on Judge0
+        if (!verifiedRun?.passed && typeof req.body?.code === 'string' && typeof req.body?.language === 'string') {
+            let finalCodeToRun = req.body.code;
+            if (duel.problem?.wrapperCode?.[req.body.language]) {
+                finalCodeToRun = duel.problem.wrapperCode[req.body.language].replace('{{USER_CODE}}', req.body.code);
+            }
+            const judgeResult = await runAllTestCases({
+                code: finalCodeToRun,
+                language: req.body.language,
+                testCases: duel.problem?.testCases || []
+            });
+            if (judgeResult.passed) {
+                verifiedRun = { passed: true, avgTimeMs: judgeResult.avgTimeMs || 0 };
+            }
+        }
+
+        if (!verifiedRun?.passed) {
+            return res.status(403).json({
+                code: 'UNVERIFIED_SUBMISSION',
+                message: 'Submission rejected: your solution must pass all server judge test cases first.'
+            });
+        }
+
+        const verifiedTimeMs = Math.max(0, Number(verifiedRun.avgTimeMs) || 0);
+        await del(verifyKey).catch(() => {});
+
         const existingSub = duel.submissions.find(s => s.user.toString() === playerId);
         if (existingSub) {
             existingSub.attempts += 1;
-            existingSub.passed = req.body.passed || false;
+            existingSub.passed = true;
             existingSub.submittedAt = new Date();
-            existingSub.timeMs = req.body.timeMs;
+            existingSub.timeMs = verifiedTimeMs;
         } else {
             duel.submissions.push({
                 user: playerId,
                 submittedAt: new Date(),
-                passed: req.body.passed || false,
+                passed: true,
                 attempts: 1,
-                timeMs: req.body.timeMs
+                timeMs: verifiedTimeMs
             });
         }
 
-        if (req.body.passed) {
+        if (true) {
             await recordSolve(playerId);
             if (duel.mode === 'optimization') {
                 const bothPassed = duel.submissions.filter(s => s.passed).length === 2;

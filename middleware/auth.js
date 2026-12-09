@@ -10,13 +10,15 @@ async function auth(req, res, next) {
   }
 
   try {
-    const decoded = jwt.verify(token, process.env.JWT_SECRET);
+    const decoded = jwt.verify(token, process.env.JWT_SECRET, { algorithms: ['HS256'] });
 
     const cacheKey = `user:session:${decoded.id}`;
     let user = await getJson(cacheKey);
 
     if (!user) {
-      user = await User.findById(decoded.id).lean();
+      user = await User.findById(decoded.id)
+        .select('_id email role username isVerified accountStatus deletionScheduledFor')
+        .lean();
 
       if (user) {
         await setJson(cacheKey, user, 600).catch(() => { });
@@ -25,6 +27,13 @@ async function auth(req, res, next) {
 
     if (!user) {
       return res.status(401).json({ message: 'Identity invalid or profile deleted.' });
+    }
+
+    if (user.accountStatus === 'pending_deletion') {
+      return res.status(403).json({
+        code: 'ACCOUNT_PENDING_DELETION',
+        message: 'Account is scheduled for deletion. Restore your account to continue.',
+      });
     }
 
     req.user = {

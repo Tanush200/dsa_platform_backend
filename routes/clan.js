@@ -34,7 +34,7 @@ router.post('/kick', auth, clanController.kickMember);
 router.post('/invite/:id/accept', auth, clanController.acceptInvite);
 router.post('/leave', auth, clanController.leaveClan);
 router.post('/transfer-leadership', auth, clanController.transferLeadership);
-router.post('/update-description', auth, auth, directiveLimiter, clanController.updateClanDescription);
+router.post('/update-description', auth, directiveLimiter, clanController.updateClanDescription);
 router.get('/:id/messages', auth, clanController.getClanMessages);
 router.get('/:id/intel', auth, clanController.getClanIntel);
 

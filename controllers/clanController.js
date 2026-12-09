@@ -115,7 +115,7 @@ exports.getClanDetails = async (req, res) => {
 
         const clan = await Clan.findOne(query)
             .populate('leader', 'nickname')
-            .populate('members', 'nickname role lastSolvedDate');
+            .populate('members', 'nickname lastSolvedDate');
 
         if (!clan) {
             return res.status(404).json({ message: 'Tactical division not found.' });
@@ -609,7 +609,7 @@ exports.requestToJoin = async (req, res) => {
         const joinRequest = new ClanJoinRequest({
             clanId,
             userId,
-            message: req.body.message || ''
+            message: typeof req.body.message === 'string' ? req.body.message.trim().slice(0, 200) : ''
         });
 
         await joinRequest.save();
@@ -629,7 +629,14 @@ exports.requestToJoin = async (req, res) => {
 
 exports.updateClanDescription = async (req, res) => {
     try {
-        const { description } = req.body;
+        const rawDescription = req.body?.description;
+        if (typeof rawDescription !== 'string') {
+            return res.status(400).json({ message: 'Description must be text.' });
+        }
+        const description = rawDescription.trim();
+        if (description.length > 200) {
+            return res.status(400).json({ message: 'Description too long. Maximum 200 characters permitted.' });
+        }
         const leaderId = req.user.id;
 
         const clan = await Clan.findOne({ leader: leaderId });

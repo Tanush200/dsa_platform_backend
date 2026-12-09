@@ -252,6 +252,9 @@ exports.joinSession = async (req, res) => {
 
     const schedule = getCurrentScheduleState(now);
     const targetKey = requestedKey || schedule.activeSession.sessionKey;
+    if (!/^\d{4}-\d{2}-\d{2}_(morning|evening)$/.test(String(targetKey))) {
+      return res.status(400).json({ message: 'Invalid session key' });
+    }
     const [dateStr, slot] = String(targetKey).split('_');
 
     if (!dateStr || (slot !== 'morning' && slot !== 'evening')) {
@@ -266,6 +269,9 @@ exports.joinSession = async (req, res) => {
 
     const user = await User.findById(req.user._id);
     if (!user) return res.status(404).json({ message: 'User not found' });
+    if (user.accountStatus === 'pending_deletion') {
+      return res.status(403).json({ message: 'Account is pending deletion.' });
+    }
 
     if (user.bannedNextSessionKey === session.sessionKey) {
       return res.status(403).json({
@@ -365,7 +371,11 @@ exports.getLobbyStatus = async (req, res) => {
   try {
     const now = new Date();
     const { sessionKey } = req.params;
-    const session = await QuizSession.findOne({ sessionKey });
+    const [dateStr, slot] = String(sessionKey || '').split('_');
+    let session = await QuizSession.findOne({ sessionKey });
+    if (!session && dateStr && (slot === 'morning' || slot === 'evening')) {
+      session = await ensureSessionDoc(dateStr, slot);
+    }
     if (!session) return res.status(404).json({ message: 'Session not found' });
 
     const [entry, lobbyCount] = await Promise.all([
@@ -379,6 +389,7 @@ exports.getLobbyStatus = async (req, res) => {
       lobbyCount,
       hasJoined: Boolean(entry),
       disqualified: Boolean(entry?.disqualified),
+      canAdminBypass: req.user.role === 'admin',
       session: sanitizeSessionForUser(session),
     });
   } catch (err) {
@@ -390,9 +401,41 @@ exports.getSessionQuestions = async (req, res) => {
   try {
     const now = new Date();
     const { sessionKey } = req.params;
+    const isAdminPreview = req.user.role === 'admin' && req.query.adminPreview === '1';
 
-    const session = await QuizSession.findOne({ sessionKey });
+    const [dateStr, slot] = String(sessionKey || '').split('_');
+    let session = await QuizSession.findOne({ sessionKey });
+    if (!session && isAdminPreview && dateStr && (slot === 'morning' || slot === 'evening')) {
+      session = await ensureSessionDoc(dateStr, slot);
+    }
     if (!session) return res.status(404).json({ message: 'Quiz session not found' });
+
+    if (isAdminPreview) {
+      const durationSeconds = session.durationSeconds || 360;
+      const previewEnd = new Date(now.getTime() + durationSeconds * 1000);
+      const sanitizedQuestions = (session.questions || []).slice(0, 15).map((q, index) => ({
+        index,
+        _id: q._id,
+        questionText: q.questionText,
+        options: q.options,
+        topic: q.topic || 'General Awareness',
+      }));
+
+      return res.json({
+        serverTime: now.toISOString(),
+        isAdminPreview: true,
+        session: {
+          ...sanitizeSessionForUser(session),
+          startTime: now,
+          endTime: previewEnd,
+          resultAt: previewEnd,
+          durationSeconds,
+        },
+        cheatWarnings: 0,
+        maxWarnings: 3,
+        questions: sanitizedQuestions,
+      });
+    }
 
     const entry = await QuizEntry.findOne({ sessionKey, userId: req.user._id });
     if (!entry) {
@@ -509,15 +552,69 @@ exports.recordCheatStrike = async (req, res) => {
 exports.submitQuiz = async (req, res) => {
   try {
     const now = new Date();
-    const { sessionKey, answers = [], totalTimeMs } = req.body;
+    const { sessionKey, answers = [], totalTimeMs, adminPreview } = req.body;
     if (!sessionKey) return res.status(400).json({ message: 'sessionKey is required' });
 
-    const [session, entry] = await Promise.all([
-      QuizSession.findOne({ sessionKey }),
-      QuizEntry.findOne({ sessionKey, userId: req.user._id }),
-    ]);
+    const isAdminPreview = req.user.role === 'admin' && Boolean(adminPreview);
+    const session = await QuizSession.findOne({ sessionKey });
+    if (!session) {
+      return res.status(404).json({ message: 'Session not found' });
+    }
 
-    if (!session || !entry) {
+    const answerMap = new Map();
+    for (const ans of answers) {
+      if (typeof ans?.questionIndex === 'number') {
+        answerMap.set(ans.questionIndex, ans);
+      }
+    }
+
+    if (isAdminPreview) {
+      let correctCount = 0;
+      let wrongCount = 0;
+      const answerReview = (session.questions || []).slice(0, 15).map((q, idx) => {
+        const provided = answerMap.get(idx);
+        const selectedOption =
+          provided && typeof provided.selectedOption === 'number'
+            ? provided.selectedOption
+            : null;
+        const isCorrect = selectedOption !== null && selectedOption === q.correctAnswer;
+        if (selectedOption !== null) {
+          if (isCorrect) correctCount++;
+          else wrongCount++;
+        }
+        return {
+          questionIndex: idx,
+          questionText: q.questionText,
+          options: q.options,
+          topic: q.topic || 'General Awareness',
+          correctAnswer: q.correctAnswer,
+          selectedOption,
+          isCorrect,
+        };
+      });
+
+      const elapsedMs =
+        typeof totalTimeMs === 'number' && totalTimeMs >= 0
+          ? Math.min(totalTimeMs, 360000)
+          : 0;
+
+      return res.json({
+        submitted: true,
+        adminPreview: true,
+        score: correctCount * 10,
+        correctCount,
+        wrongCount,
+        totalQuestions: Math.min(15, session.questions.length),
+        totalTimeMs: elapsedMs,
+        answerReview,
+        session: sanitizeSessionForUser(session),
+        serverTime: now.toISOString(),
+      });
+    }
+
+    const entry = await QuizEntry.findOne({ sessionKey, userId: req.user._id });
+
+    if (!entry) {
       return res.status(404).json({ message: 'Session or entry not found' });
     }
     if (entry.disqualified) {
@@ -543,21 +640,20 @@ exports.submitQuiz = async (req, res) => {
       return res.status(400).json({ message: 'Submission window closed.' });
     }
 
-    const answerMap = new Map();
-    for (const ans of answers) {
-      if (typeof ans?.questionIndex === 'number') {
-        answerMap.set(ans.questionIndex, ans);
-      }
-    }
-
     let correctCount = 0;
     let wrongCount = 0;
     const normalizedAnswers = [];
 
     session.questions.forEach((q, idx) => {
       const provided = answerMap.get(idx);
+      const rawSelected = provided?.selectedOption;
       const selected =
-        provided && typeof provided.selectedOption === 'number' ? provided.selectedOption : null;
+        typeof rawSelected === 'number' &&
+        Number.isInteger(rawSelected) &&
+        rawSelected >= 0 &&
+        rawSelected < (q.options?.length || 4)
+          ? rawSelected
+          : null;
       if (selected !== null) {
         if (selected === q.correctAnswer) correctCount++;
         else wrongCount++;
@@ -565,17 +661,19 @@ exports.submitQuiz = async (req, res) => {
       normalizedAnswers.push({
         questionIndex: idx,
         selectedOption: selected,
-        timeSpentMs: Number(provided?.timeSpentMs) || 0,
+        timeSpentMs: Math.max(0, Math.min(360000, Number(provided?.timeSpentMs) || 0)),
       });
     });
 
+    const serverElapsedMs = Math.min(
+      Math.max(0, now.getTime() - (entry.startedQuizAt || session.startTime).getTime()),
+      360000
+    );
+    const minCredibleMs = Math.max(0, serverElapsedMs - 5000);
     const elapsedMs =
-      typeof totalTimeMs === 'number' && totalTimeMs >= 0
-        ? Math.min(totalTimeMs, 360000)
-        : Math.min(
-            Math.max(0, now.getTime() - (entry.startedQuizAt || session.startTime).getTime()),
-            360000
-          );
+      typeof totalTimeMs === 'number' && Number.isFinite(totalTimeMs) && totalTimeMs >= 0
+        ? Math.min(Math.max(totalTimeMs, minCredibleMs), 360000)
+        : serverElapsedMs;
 
     const score = correctCount * 10;
 
@@ -606,10 +704,16 @@ exports.submitQuiz = async (req, res) => {
 exports.markPostQuizAdWatched = async (req, res) => {
   try {
     const { sessionKey } = req.body;
-    await QuizEntry.findOneAndUpdate(
-      { sessionKey, userId: req.user._id },
+    if (typeof sessionKey !== 'string' || !sessionKey.trim()) {
+      return res.status(400).json({ message: 'sessionKey is required' });
+    }
+    const updated = await QuizEntry.findOneAndUpdate(
+      { sessionKey: sessionKey.trim(), userId: req.user._id },
       { $set: { postQuizAdWatched: true } }
     );
+    if (!updated) {
+      return res.status(404).json({ message: 'Quiz entry not found for session' });
+    }
     res.json({ ok: true });
   } catch (err) {
     res.status(500).json({ message: 'Failed to update ad state' });
@@ -654,6 +758,28 @@ exports.getSessionResults = async (req, res) => {
       QuizEntry.countDocuments({ sessionKey }),
     ]);
 
+    const myAnswerMap = new Map();
+    if (updatedMyEntry && Array.isArray(updatedMyEntry.answers)) {
+      for (const a of updatedMyEntry.answers) {
+        if (typeof a?.questionIndex === 'number') {
+          myAnswerMap.set(a.questionIndex, a.selectedOption);
+        }
+      }
+    }
+
+    const answerReview = (session.questions || []).slice(0, 15).map((q, idx) => {
+      const selectedOption = myAnswerMap.has(idx) ? myAnswerMap.get(idx) : null;
+      return {
+        questionIndex: idx,
+        questionText: q.questionText,
+        options: q.options,
+        topic: q.topic || 'General Awareness',
+        correctAnswer: q.correctAnswer,
+        selectedOption,
+        isCorrect: selectedOption !== null && selectedOption === q.correctAnswer,
+      };
+    });
+
     res.json({
       ready: true,
       serverTime: now.toISOString(),
@@ -662,6 +788,7 @@ exports.getSessionResults = async (req, res) => {
       totalParticipants,
       pagination: buildPaginationMeta(totalValid, page, limit),
       myEntry: updatedMyEntry || null,
+      answerReview,
       leaderboard: entries.map((e, i) => ({
         rank: e.rank || skip + i + 1,
         userId: e.userId?._id,

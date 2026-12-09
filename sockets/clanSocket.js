@@ -12,7 +12,13 @@ module.exports = (io) => {
             if (!token) return next(new Error('Authentication required for secure comms.'));
 
             const secret = process.env.JWT_SECRET;
-            const decoded = jwt.verify(token, secret);
+            if (!secret) return next(new Error('Authentication unavailable.'));
+            const decoded = jwt.verify(token, secret, { algorithms: ['HS256'] });
+
+            const user = await User.findById(decoded.id).select('_id accountStatus');
+            if (!user || user.accountStatus === 'pending_deletion') {
+                return next(new Error('Identity invalid or scheduled for deletion.'));
+            }
 
             socket.userId = decoded.id;
             next();
@@ -43,12 +49,15 @@ module.exports = (io) => {
             }
         });
 
-        socket.on('clan:sendMessage', async ({ clanId, content }) => {
+        socket.on('clan:sendMessage', async ({ clanId, content } = {}) => {
             const userId = socket.userId;
-            if (!clanId || !userId || !content) return;
+            if (!clanId || !userId || typeof content !== 'string') return;
+            const trimmedContent = content.trim();
+            if (!trimmedContent || trimmedContent.length > 1000) return;
 
             try {
-                const user = await User.findById(userId).select('username nickname clanId');
+                const user = await User.findById(userId).select('username nickname clanId accountStatus');
+                if (!user || user.accountStatus === 'pending_deletion') return;
 
                 if (!user.clanId || user.clanId.toString() !== clanId.toString()) {
                     logger.error({ userId, clanId }, "[Comms Breach Attempt] Unauthorized transmission attempt");
@@ -56,7 +65,7 @@ module.exports = (io) => {
                 }
 
 
-                const sanitizedContent = content
+                const sanitizedContent = trimmedContent
                     .replace(/&/g, '&amp;')
                     .replace(/</g, '&lt;')
                     .replace(/>/g, '&gt;')

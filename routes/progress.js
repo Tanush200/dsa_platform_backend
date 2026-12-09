@@ -5,10 +5,14 @@ const { noCache } = require('../middleware/cache');
 
 router.use(noCache);
 
+const mongoose = require('mongoose');
 const Progress = require('../models/Progress');
 const { auth } = require('../middleware/auth');
 const User = require('../models/User');
 const { recordSolve } = require('../services/userActivityService');
+
+const ALLOWED_STATUSES = new Set(['Todo', 'Review', 'Solved']);
+const ALLOWED_RATINGS = new Set(['Easy', 'Medium', 'Hard', 'None', '']);
 
 router.get('/', auth, async (req, res) => {
   try {
@@ -22,6 +26,16 @@ router.get('/', auth, async (req, res) => {
 router.post('/', auth, async (req, res) => {
   try {
     const { problemId, status, notes, difficultyRating } = req.body;
+    if (!mongoose.Types.ObjectId.isValid(problemId)) {
+      return res.status(400).json({ message: 'Invalid problemId' });
+    }
+    if (status !== undefined && !ALLOWED_STATUSES.has(status)) {
+      return res.status(400).json({ message: 'Invalid progress status' });
+    }
+    if (difficultyRating !== undefined && !ALLOWED_RATINGS.has(difficultyRating)) {
+      return res.status(400).json({ message: 'Invalid difficulty rating' });
+    }
+    const cleanNotes = notes !== undefined ? String(notes).slice(0, 5000) : undefined;
 
     let progress = await Progress.findOne({ userId: req.user.id, problemId });
     let incomingStatus = status || (progress ? progress.status : 'Todo');
@@ -55,7 +69,7 @@ router.post('/', auth, async (req, res) => {
 
     if (progress) {
       if (status) progress.status = status;
-      if (notes !== undefined) progress.notes = notes;
+      if (cleanNotes !== undefined) progress.notes = cleanNotes;
       if (difficultyRating !== undefined) progress.difficultyRating = difficultyRating;
       progress.nextReviewDate = nextReviewDate;
       await progress.save();
@@ -64,7 +78,7 @@ router.post('/', auth, async (req, res) => {
         userId: req.user.id,
         problemId,
         status: incomingStatus,
-        notes: notes || '',
+        notes: cleanNotes || '',
         difficultyRating: difficultyRating || '',
         nextReviewDate
       });

@@ -75,16 +75,19 @@ module.exports = function attachDuelSocket(io) {
 
             const secret = process.env.JWT_SECRET;
             if (!secret) return next(new Error('Internal Security Error: Missing Key'));
-            const decoded = jwt.verify(token, secret);
+            const decoded = jwt.verify(token, secret, { algorithms: ['HS256'] });
 
             if (decoded.type !== 'socket_admission') {
                 return next(new Error('Invalid token type for socket access'));
             }
 
             const User = require('../models/User');
-            const user = await User.findById(decoded.id);
+            const user = await User.findById(decoded.id).select('_id isVerified accountStatus');
             if (!user) return next(new Error('User identity not found in registry'));
             if (!user.isVerified) return next(new Error('Identity verification required'));
+            if (user.accountStatus === 'pending_deletion') {
+                return next(new Error('Account is pending deletion'));
+            }
 
             socket.userId = decoded.id;
             socket.username = decoded.username;
@@ -97,14 +100,21 @@ module.exports = function attachDuelSocket(io) {
     io.on('connection', (socket) => {
         // console.log(`[Duel] Connected: ${socket.username} (${socket.id})`);
 
-        socket.on('duel:joinQueue', async ({ mode = 'speed', elo = 1000 }) => {
+        socket.on('duel:joinQueue', async ({ mode = 'speed' } = {}) => {
             const queue = queues[mode];
             if (!queue) return socket.emit('duel:error', { message: 'Invalid mode' });
 
             const alreadyQueued = queue.find(p => p.userId === socket.userId);
             if (alreadyQueued) return socket.emit('duel:error', { message: 'Already in queue' });
 
-            const playerItem = { userId: socket.userId, socketId: socket.id, elo, username: socket.username };
+            let authoratitiveElo = 1000;
+            try {
+                const DuelProfile = require('../models/DuelProfile');
+                const prof = await DuelProfile.findOne({ user: socket.userId }).select('elo').lean();
+                if (prof && typeof prof.elo === 'number') authoratitiveElo = prof.elo;
+            } catch {}
+
+            const playerItem = { userId: socket.userId, socketId: socket.id, elo: authoratitiveElo, username: socket.username };
             queue.push(playerItem);
             socketUserMap[socket.id] = { userId: socket.userId, mode };
 
@@ -272,6 +282,7 @@ module.exports = function attachDuelSocket(io) {
         });
 
         socket.on('duel:progressUpdate', ({ roomId, attempts, testsPassed, totalTests }) => {
+            if (!roomId || !socket.rooms.has(roomId)) return;
             socket.to(roomId).emit('duel:opponentProgress', {
                 userId: socket.userId,
                 username: socket.username,
@@ -285,6 +296,9 @@ module.exports = function attachDuelSocket(io) {
             try {
                 const duel = await Duel.findById(duelId);
                 if (!duel || duel.status !== 'active') return;
+                if (!duel.players.some(p => p.toString() === String(socket.userId))) {
+                    return socket.emit('duel:error', { message: 'Unauthorized duel action' });
+                }
 
                 const winnerId = duel.players.find(p => p.toString() !== socket.userId);
                 const loserId = socket.userId;
@@ -350,15 +364,18 @@ module.exports = function attachDuelSocket(io) {
             }
         });
 
-        socket.on('socket:joinRoom', ({ roomId }) => {
-            if (roomId) {
+        socket.on('socket:joinRoom', async ({ roomId } = {}) => {
+            if (typeof roomId !== 'string' || !roomId.trim()) return;
+            try {
+                const duel = await Duel.findOne({ roomId, players: socket.userId }).select('_id').lean();
+                if (!duel) return;
                 socket.join(roomId);
-                // console.log(`[Duel] ${socket.username} rejoined room ${roomId}`);
-            }
+            } catch {}
         });
 
         socket.on('duel:chat', ({ roomId, message }) => {
-            const sanitized = message?.trim().slice(0, 200);
+            if (!roomId || !socket.rooms.has(roomId)) return;
+            const sanitized = typeof message === 'string' ? message.trim().slice(0, 200) : '';
             if (!sanitized) return;
             io.to(roomId).emit('duel:chatMessage', {
                 userId: socket.userId,
@@ -368,10 +385,13 @@ module.exports = function attachDuelSocket(io) {
             });
         });
 
-        socket.on('duel:finished', ({ roomId }) => {
-            // Tells the room (primarily the opponent) that the duel has formally ended
-            // so they can fetch the final result from the database
-            socket.to(roomId).emit('duel:ended');
+        socket.on('duel:finished', async ({ roomId } = {}) => {
+            if (!roomId || !socket.rooms.has(roomId)) return;
+            try {
+                const finishedDuel = await Duel.findOne({ roomId, players: socket.userId, status: 'finished' }).select('_id').lean();
+                if (!finishedDuel) return;
+                socket.to(roomId).emit('duel:ended');
+            } catch {}
         });
 
         socket.on('disconnect', () => {

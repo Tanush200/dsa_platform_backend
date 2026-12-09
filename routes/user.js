@@ -1,7 +1,19 @@
 const express = require('express');
 const router = express.Router();
 const jwt = require('jsonwebtoken');
+const mongoose = require('mongoose');
 const { noCache } = require('../middleware/cache');
+
+const escapeRegex = (str) => String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const isSafeHttpUrl = (val) => {
+  if (!val) return true;
+  try {
+    const parsed = new URL(val.startsWith('http://') || val.startsWith('https://') ? val : `https://${val}`);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+};
 
 
 router.use(noCache);
@@ -22,7 +34,7 @@ async function resolveVerifiedUser(req) {
   const bearer = req.header('Authorization')?.split(' ')[1];
   if (bearer) {
     try {
-      const decoded = jwt.verify(bearer, process.env.JWT_SECRET);
+      const decoded = jwt.verify(bearer, process.env.JWT_SECRET, { algorithms: ['HS256'] });
       const user = await User.findById(decoded.id);
       if (!user) return { errorStatus: 404, errorMessage: 'Account not found.' };
       return { user, via: 'token' };
@@ -31,8 +43,11 @@ async function resolveVerifiedUser(req) {
     }
   }
 
-  const email = String(req.body?.email || '').trim().toLowerCase();
-  const password = String(req.body?.password || '');
+  if (typeof req.body?.email !== 'string' || typeof req.body?.password !== 'string') {
+    return { errorStatus: 400, errorMessage: 'Registered email and password are required.' };
+  }
+  const email = req.body.email.trim().toLowerCase();
+  const password = req.body.password;
   if (!email || !password) {
     return { errorStatus: 400, errorMessage: 'Registered email and password are required.' };
   }
@@ -205,6 +220,9 @@ router.get('/admin/deletion-requests', auth, admin, async (req, res) => {
  */
 router.post('/admin/deletion-requests/:userId/restore', auth, admin, async (req, res) => {
   try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.userId)) {
+      return res.status(400).json({ message: 'Invalid user ID.' });
+    }
     const user = await User.findById(req.params.userId);
     if (!user) {
       return res.status(404).json({ message: 'User not found or already permanently deleted.' });
@@ -226,6 +244,9 @@ router.post('/admin/deletion-requests/:userId/restore', auth, admin, async (req,
  */
 router.delete('/admin/deletion-requests/:userId', auth, admin, async (req, res) => {
   try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.userId)) {
+      return res.status(400).json({ message: 'Invalid user ID.' });
+    }
     const target = await User.findById(req.params.userId).select('email role');
     if (!target) {
       return res.status(404).json({ message: 'User not found or already deleted.' });
@@ -320,16 +341,20 @@ router.put('/onboarding', auth, async (req, res) => {
 
 router.put('/timeline', auth, async (req, res) => {
   try {
-    const { durationDays } = req.body;
+    const parsedDays = Number(req.body?.durationDays);
+    if (!Number.isInteger(parsedDays) || parsedDays < 1 || parsedDays > 3650) {
+      return res.status(400).json({ message: 'durationDays must be an integer between 1 and 3650.' });
+    }
     const user = await User.findByIdAndUpdate(
       req.user.id,
       {
-        targetDurationDays: durationDays,
+        targetDurationDays: parsedDays,
         startDate: new Date()
       },
       { returnDocument: 'after' }
     ).select('-password');
 
+    await del(`user:session:${req.user.id}`).catch(() => {});
     res.json(user);
   } catch (err) {
     res.status(500).json({ message: 'Server error' });
@@ -339,7 +364,7 @@ router.put('/timeline', auth, async (req, res) => {
 router.put('/nickname', auth, async (req, res) => {
   try {
     const { nickname } = req.body;
-    if (!nickname || nickname.length < 3 || nickname.length > 15) {
+    if (typeof nickname !== 'string' || nickname.length < 3 || nickname.length > 15) {
       return res.status(400).json({ message: 'Nickname must be between 3 and 15 characters' });
     }
 
@@ -348,7 +373,7 @@ router.put('/nickname', auth, async (req, res) => {
     }
 
     const existing = await User.findOne({
-      nickname: { $regex: new RegExp(`^${nickname}$`, 'i') },
+      nickname: { $regex: new RegExp(`^${escapeRegex(nickname)}$`, 'i') },
       _id: { $ne: req.user.id }
     });
     if (existing) {
@@ -372,12 +397,15 @@ router.put('/nickname', auth, async (req, res) => {
 
 router.put('/email', auth, async (req, res) => {
   try {
-    const { email } = req.body;
-    if (!email || !email.includes('@')) {
+    if (typeof req.body?.email !== 'string') {
+      return res.status(400).json({ message: 'Valid email is required' });
+    }
+    const cleanEmail = req.body.email.trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
       return res.status(400).json({ message: 'Valid email is required' });
     }
 
-    const existingUser = await User.findOne({ email, _id: { $ne: req.user.id } });
+    const existingUser = await User.findOne({ email: cleanEmail, _id: { $ne: req.user.id } });
     if (existingUser) {
       return res.status(400).json({ message: 'Email already in use' });
     }
@@ -385,7 +413,7 @@ router.put('/email', auth, async (req, res) => {
     const user = await User.findByIdAndUpdate(
       req.user.id,
       {
-        email,
+        email: cleanEmail,
         isVerified: false,
       },
       { returnDocument: 'after' }
@@ -413,7 +441,13 @@ router.put('/profile-meta', auth, async (req, res) => {
 
     for (const key of allowed) {
       if (req.body[key] !== undefined) {
-        if (Array.isArray(req.body[key])) {
+        if (key === 'portfolioUrl') {
+          const rawUrl = String(req.body[key]).trim().substring(0, 300);
+          if (rawUrl && !isSafeHttpUrl(rawUrl)) {
+            return res.status(400).json({ message: 'Portfolio URL must use http:// or https://.' });
+          }
+          updates.portfolioUrl = rawUrl;
+        } else if (Array.isArray(req.body[key])) {
           updates[key] = req.body[key].slice(0, 10).map(s => String(s).trim()).filter(Boolean);
         } else {
           updates[key] = String(req.body[key]).trim().substring(0, 300);
@@ -468,9 +502,12 @@ router.delete('/me', auth, async (req, res) => {
 
 router.get('/profile/:nickname', async (req, res) => {
   try {
-    const { nickname } = req.params;
+    const rawNickname = String(req.params.nickname || '').trim();
+    if (!rawNickname || rawNickname.length > 40) {
+      return res.status(400).json({ message: 'Invalid nickname.' });
+    }
     const user = await User.findOne({
-      nickname: { $regex: new RegExp(`^${nickname}$`, 'i') }
+      nickname: { $regex: new RegExp(`^${escapeRegex(rawNickname)}$`, 'i') }
     }).select('nickname bio githubHandle linkedinHandle portfolioUrl languages skills solveHistory currentStreak maxStreak lastSolvedDate');
 
     if (!user) {

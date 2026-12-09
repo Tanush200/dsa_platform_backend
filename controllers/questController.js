@@ -41,6 +41,9 @@ exports.submitQuest = async (req, res) => {
     try {
         const { questId, answers } = req.body;
         const userId = req.user._id;
+        if (!mongoose.Types.ObjectId.isValid(questId) || !Array.isArray(answers)) {
+            return res.status(400).json({ status: 'fail', message: 'Valid questId and answers array are required' });
+        }
 
         const quest = await DailyQuest.findById(questId);
         if (!quest) return res.status(404).json({ status: 'fail', message: 'Quest not found' });
@@ -58,7 +61,10 @@ exports.submitQuest = async (req, res) => {
         if (existingSubmission) {
             return res.status(400).json({ status: 'fail', message: 'You have already submitted this quest' });
         }
-        const totalTimeTaken = answers.reduce((acc, curr) => acc + (curr.timeTaken || 0), 0);
+        const totalTimeTaken = Math.min(
+            Math.max(0, answers.reduce((acc, curr) => acc + Math.max(0, Number(curr?.timeTaken) || 0), 0)),
+            (quest.durationMinutes || 30) * 60 * 1000
+        );
 
         try {
             const submission = await QuestSubmission.create({

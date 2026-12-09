@@ -36,10 +36,9 @@ const isAllowedOrigin = (origin) => {
   if (!origin) return true;
   if (process.env.NODE_ENV !== 'production') return true;
   const normalized = origin.replace(/\/+$/, '');
-  const isLocalhost = /^http:\/\/(localhost|127\.0\.0\.1|10\.\d+\.\d+\.\d+)(:\d+)?$/.test(normalized);
   const isVercelPreview = /^https:\/\/dsa-platform-frontend-[a-z0-9-]+-tanush200s-projects\.vercel\.app$/.test(normalized);
-  const isRepliapp = /^https:\/\/([a-z0-9-]+\.)?repliapp\.work$/.test(normalized);
-  return allowedOrigins.includes(normalized) || isVercelPreview || isRepliapp || isLocalhost;
+  const allowLocalDev = process.env.ALLOW_LOCAL_CORS === 'true' && /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(normalized);
+  return allowedOrigins.includes(normalized) || isVercelPreview || allowLocalDev;
 };
 
 logger.info({ allowedOrigins }, "CORS configuration initialized");
@@ -162,6 +161,56 @@ const authLimiter = rateLimit({
   skip: (req) => req.method === 'OPTIONS' || process.env.NODE_ENV !== 'production',
 });
 app.use('/api/auth', authLimiter);
+
+const credentialActionLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 15,
+  message: { status: 'fail', message: 'Too many sensitive account attempts. Please wait 15 minutes and try again.' },
+  standardHeaders: true,
+  legacyHeaders: false,
+  skip: (req) => req.method === 'OPTIONS' || process.env.NODE_ENV !== 'production',
+});
+app.use('/api/auth/login', credentialActionLimiter);
+app.use('/api/auth/register', credentialActionLimiter);
+app.use('/api/auth/forgot-password', credentialActionLimiter);
+app.use('/api/auth/reset-password', credentialActionLimiter);
+app.use('/api/user/request-deletion', credentialActionLimiter);
+app.use('/api/user/restore-account', credentialActionLimiter);
+
+// In-place recursive NoSQL operator & null-byte sanitizer (Express 5 safe)
+function sanitizeObjectInPlace(target) {
+  if (!target || typeof target !== 'object') return;
+  if (Array.isArray(target)) {
+    for (let i = 0; i < target.length; i++) {
+      if (typeof target[i] === 'string') {
+        target[i] = target[i].replace(/\0/g, '');
+      } else {
+        sanitizeObjectInPlace(target[i]);
+      }
+    }
+    return;
+  }
+  for (const key of Object.keys(target)) {
+    if (key.startsWith('$') || key.includes('.')) {
+      delete target[key];
+      continue;
+    }
+    const val = target[key];
+    if (typeof val === 'string') {
+      target[key] = val.replace(/\0/g, '');
+    } else if (val && typeof val === 'object') {
+      sanitizeObjectInPlace(val);
+    }
+  }
+}
+
+app.use((req, res, next) => {
+  sanitizeObjectInPlace(req.body);
+  sanitizeObjectInPlace(req.query);
+  sanitizeObjectInPlace(req.params);
+  next();
+});
+
 app.use(cookieParser());
 app.use(express.json({ limit: '10kb' }));
 

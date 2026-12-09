@@ -7,7 +7,17 @@ const logger = require('../utils/logger');
 
 // Store chunks in memory for relaying to Cloudflare R2
 const storage = multer.memoryStorage();
-const upload = multer({ storage });
+const upload = multer({
+  storage,
+  limits: { fileSize: 100 * 1024 * 1024 }
+});
+
+const isValidBriefingKey = (key) =>
+  typeof key === 'string' &&
+  key.startsWith('briefings/') &&
+  !key.includes('..') &&
+  !key.includes('\0') &&
+  key.length <= 260;
 
 /**
  * Step 1: Initialize Multipart Upload
@@ -41,6 +51,9 @@ router.post('/chunk', auth, admin, upload.single('chunk'), async (req, res) => {
     if (!req.file || !uploadId || !fileKey || !partNumber) {
       return res.status(400).json({ message: 'chunk, uploadId, fileKey, and partNumber are required' });
     }
+    if (!isValidBriefingKey(fileKey)) {
+      return res.status(400).json({ message: 'Invalid fileKey' });
+    }
 
     const eTag = await r2Service.uploadPart(fileKey, uploadId, parseInt(partNumber, 10), req.file.buffer);
 
@@ -58,8 +71,11 @@ router.post('/chunk', auth, admin, upload.single('chunk'), async (req, res) => {
 router.post('/complete', auth, admin, async (req, res) => {
   try {
     const { uploadId, fileKey, parts } = req.body;
-    if (!uploadId || !fileKey || !parts) {
+    if (!uploadId || !fileKey || !Array.isArray(parts)) {
       return res.status(400).json({ message: 'uploadId, fileKey, and parts are required' });
+    }
+    if (!isValidBriefingKey(fileKey)) {
+      return res.status(400).json({ message: 'Invalid fileKey' });
     }
 
     const videoUrl = await r2Service.completeMultipartUpload(fileKey, uploadId, parts);
@@ -80,6 +96,9 @@ router.post('/abort', auth, admin, async (req, res) => {
     if (!uploadId || !fileKey) {
       return res.status(400).json({ message: 'uploadId and fileKey are required' });
     }
+    if (!isValidBriefingKey(fileKey)) {
+      return res.status(400).json({ message: 'Invalid fileKey' });
+    }
 
     await r2Service.abortMultipartUpload(fileKey, uploadId);
     res.json({ message: 'Multipart upload aborted' });
@@ -94,7 +113,11 @@ router.post('/abort', auth, admin, async (req, res) => {
  */
 router.get('/url/:key', auth, async (req, res) => {
   try {
-    const url = await r2Service.getPresignedUrl(decodeURIComponent(req.params.key));
+    const decodedKey = decodeURIComponent(req.params.key || '');
+    if (!isValidBriefingKey(decodedKey)) {
+      return res.status(400).json({ message: 'Invalid video key' });
+    }
+    const url = await r2Service.getPresignedUrl(decodedKey);
     res.json({ url });
   } catch (err) {
     logger.error(err, 'Failed to get R2 signed URL');

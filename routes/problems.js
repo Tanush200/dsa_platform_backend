@@ -31,13 +31,20 @@ router.post('/', [auth, admin], async (req, res) => {
 router.post('/reorder', [auth, admin], async (req, res) => {
   try {
     const updates = req.body;
-    const ops = updates.map(({ _id, order }) => ({
-      updateOne: {
-        filter: { _id },
-        update: { $set: { order } }
-      }
-    }));
-    await Problem.bulkWrite(ops);
+    if (!Array.isArray(updates)) {
+      return res.status(400).json({ error: 'updates must be an array' });
+    }
+    const ops = updates
+      .filter(u => u && typeof u._id === 'string' && /^[a-f0-9]{24}$/i.test(u._id) && Number.isFinite(Number(u.order)))
+      .map(({ _id, order }) => ({
+        updateOne: {
+          filter: { _id },
+          update: { $set: { order: Number(order) } }
+        }
+      }));
+    if (ops.length > 0) {
+      await Problem.bulkWrite(ops);
+    }
     res.json({ message: 'Order updated' });
   } catch (error) {
     res.status(500).json({ error: error.message });
@@ -47,9 +54,18 @@ router.post('/reorder', [auth, admin], async (req, res) => {
 
 router.put('/:id', [auth, admin], async (req, res) => {
   try {
+    const { title, topic, pattern, difficulty, leetcodeLink, order } = req.body;
+    const allowedUpdates = {};
+    if (title !== undefined) allowedUpdates.title = title;
+    if (topic !== undefined) allowedUpdates.topic = topic;
+    if (pattern !== undefined) allowedUpdates.pattern = pattern;
+    if (difficulty !== undefined) allowedUpdates.difficulty = difficulty;
+    if (leetcodeLink !== undefined) allowedUpdates.leetcodeLink = leetcodeLink;
+    if (order !== undefined && Number.isFinite(Number(order))) allowedUpdates.order = Number(order);
+
     const updatedProblem = await Problem.findByIdAndUpdate(
       req.params.id,
-      req.body,
+      { $set: allowedUpdates },
       { new: true, returnDocument: 'after' }
     );
     res.json(updatedProblem);

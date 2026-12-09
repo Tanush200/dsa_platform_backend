@@ -1,3 +1,4 @@
+const crypto = require('crypto');
 const mongoose = require('mongoose');
 const SurvivalQuestion = require('../models/SurvivalQuestion');
 const Duel = require('../models/Duel');
@@ -145,16 +146,19 @@ module.exports = function attachFriendlySocket(io) {
 
             const secret = process.env.JWT_SECRET;
             if (!secret) return next(new Error('Internal Security Error: Missing Key'));
-            const decoded = jwt.verify(token, secret);
+            const decoded = jwt.verify(token, secret, { algorithms: ['HS256'] });
 
             if (decoded.type !== 'socket_admission') {
                 return next(new Error('Invalid token type for socket access'));
             }
 
             const User = require('../models/User');
-            const user = await User.findById(decoded.id);
+            const user = await User.findById(decoded.id).select('_id nickname isVerified accountStatus');
             if (!user) return next(new Error('User identity not found in registry'));
             if (!user.isVerified) return next(new Error('Identity verification required'));
+            if (user.accountStatus === 'pending_deletion') {
+                return next(new Error('Account is pending deletion'));
+            }
 
             socket.userId = decoded.id;
             socket.username = decoded.username;
@@ -167,8 +171,8 @@ module.exports = function attachFriendlySocket(io) {
 
     io.on('connection', (socket) => {
 
-        socket.on('friendly:create', async ({ mode, domain }) => {
-            const shortId = Math.random().toString(36).substr(2, 6).toUpperCase();
+        socket.on('friendly:create', async ({ mode, domain } = {}) => {
+            const shortId = crypto.randomBytes(4).toString('hex').slice(0, 6).toUpperCase();
             const roomId = `friendly_${shortId}`;
 
             const baseUrl = process.env.FRONTEND_URL || 'https://peak.repliapp.work';
@@ -208,8 +212,12 @@ module.exports = function attachFriendlySocket(io) {
             });
         });
 
-        socket.on('friendly:join', async ({ shortId }) => {
-            const roomId = `friendly_${shortId}`;
+        socket.on('friendly:join', async ({ shortId } = {}) => {
+            if (typeof shortId !== 'string' || !/^[A-Z0-9]{4,12}$/i.test(shortId.trim())) {
+                return socket.emit('friendly:error', { message: 'Invalid room code' });
+            }
+            const cleanShortId = shortId.trim().toUpperCase();
+            const roomId = `friendly_${cleanShortId}`;
             const room = await getJson(REDIS_FRIENDLY_PREFIX + roomId);
 
             if (!room) return socket.emit('friendly:error', { message: "Match not found" });
@@ -293,7 +301,9 @@ module.exports = function attachFriendlySocket(io) {
             }
         });
 
-        socket.on('friendly:answer', async ({ roomId, selectedOptionIndex }) => {
+        socket.on('friendly:answer', async ({ roomId, selectedOptionIndex } = {}) => {
+            if (typeof roomId !== 'string' || !roomId) return;
+            if (typeof selectedOptionIndex !== 'number' || !Number.isInteger(selectedOptionIndex) || selectedOptionIndex < 0 || selectedOptionIndex > 3) return;
             await evaluateFriendlyAnswer(roomId, socket.userId, selectedOptionIndex, io);
         });
 

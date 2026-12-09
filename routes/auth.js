@@ -5,7 +5,7 @@ const crypto = require('crypto');
 const { noCache } = require('../middleware/cache');
 const User = require('../models/User');
 const TokenTransaction = require('../models/TokenTransaction');
-const { sendVerificationEmail, sendMigrationEmail } = require('../services/emailService');
+const { sendVerificationEmail, sendMigrationEmail, sendPasswordResetEmail } = require('../services/emailService');
 const { auth: protect } = require('../middleware/auth');
 const firebaseAdmin = require('../lib/firebaseAdmin');
 const verifyGate = require('../middleware/verifyGate');
@@ -65,13 +65,19 @@ router.use(noCache);
 router.post('/register', async (req, res) => {
   try {
     const { username, email, password, referralCode } = req.body;
-    const normalizedEmail = String(email || '').trim().toLowerCase();
+    if (typeof email !== 'string' || typeof password !== 'string') {
+      return res.status(400).json({ message: 'Email and password must be strings.' });
+    }
+    const normalizedEmail = email.trim().toLowerCase();
 
     if (!normalizedEmail || !password) {
       return res.status(400).json({ message: 'Email and password are required.' });
     }
-    if (String(password).length < 6) {
-      return res.status(400).json({ message: 'Password must be at least 6 characters.' });
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
+      return res.status(400).json({ message: 'Please enter a valid email address.' });
+    }
+    if (password.length < 6 || password.length > 128) {
+      return res.status(400).json({ message: 'Password must be between 6 and 128 characters.' });
     }
 
     const existingEmail = await User.findOne({ email: normalizedEmail });
@@ -135,8 +141,11 @@ router.post('/register', async (req, res) => {
 
 router.post('/login', async (req, res) => {
   try {
-    const normalizedEmail = String(req.body?.email || '').trim().toLowerCase();
-    const password = req.body?.password;
+    if (typeof req.body?.email !== 'string' || typeof req.body?.password !== 'string') {
+      return res.status(400).json({ message: 'Email and password are required.' });
+    }
+    const normalizedEmail = req.body.email.trim().toLowerCase();
+    const password = req.body.password;
 
     if (!normalizedEmail || !password) {
       return res.status(400).json({ message: 'Email and password are required.' });
@@ -306,6 +315,20 @@ router.post('/google-login', async (req, res) => {
       }
     }
 
+    if (user.accountStatus === 'pending_deletion') {
+      if (user.deletionScheduledFor && new Date(user.deletionScheduledFor) <= new Date()) {
+        await permanentlyDeleteUser(user._id);
+        return res.status(401).json({ message: 'Account retention window expired and data was permanently deleted.' });
+      }
+      const daysRemaining = computeDaysRemaining(user.deletionScheduledFor);
+      return res.status(403).json({
+        code: 'ACCOUNT_PENDING_DELETION',
+        message: `Your account is scheduled for deletion (${daysRemaining} days remaining). Restore it to sign in.`,
+        deletionScheduledFor: user.deletionScheduledFor,
+        daysRemaining,
+      });
+    }
+
     const token = jwt.sign({ id: user._id }, process.env.JWT_SECRET, { expiresIn: '7d' });
 
     res.json({
@@ -361,8 +384,14 @@ router.post('/resend-verification', protect, async (req, res) => {
 
 router.post('/forgot-password', async (req, res) => {
   try {
-    const { email } = req.body;
-    const user = await User.findOne({ email });
+    if (typeof req.body?.email !== 'string') {
+      return res.status(400).json({ message: 'Valid email is required.' });
+    }
+    const normalizedEmail = req.body.email.trim().toLowerCase();
+    if (!normalizedEmail) {
+      return res.status(400).json({ message: 'Valid email is required.' });
+    }
+    const user = await User.findOne({ email: normalizedEmail });
 
     if (!user) {
       return res.json({ message: 'If an account exists, an override protocol has been transmitted.' });
@@ -373,7 +402,7 @@ router.post('/forgot-password', async (req, res) => {
     user.resetPasswordExpires = Date.now() + 3600000;
     await user.save();
 
-    await sendPasswordResetEmail(email, resetToken, user.username);
+    await sendPasswordResetEmail(user.email, resetToken, user.username);
 
     res.json({ message: 'Override protocol transmitted. Check your inbox.' });
   } catch (error) {
@@ -387,8 +416,15 @@ router.post('/forgot-password', async (req, res) => {
 router.post('/reset-password', async (req, res) => {
   try {
     const { token, password } = req.body;
+    if (typeof token !== 'string' || !/^[a-f0-9]{32,128}$/i.test(token.trim())) {
+      return res.status(400).json({ message: 'Override token invalid or expired.' });
+    }
+    if (typeof password !== 'string' || password.length < 6 || password.length > 128) {
+      return res.status(400).json({ message: 'Password must be between 6 and 128 characters.' });
+    }
+
     const user = await User.findOne({
-      resetPasswordToken: token,
+      resetPasswordToken: token.trim(),
       resetPasswordExpires: { $gt: Date.now() }
     });
 
@@ -400,6 +436,7 @@ router.post('/reset-password', async (req, res) => {
     user.resetPasswordToken = null;
     user.resetPasswordExpires = null;
     await user.save();
+    await del(`user:session:${user._id}`).catch(() => {});
 
     res.json({ message: 'Access Secret successfully synchronized. You may now log in.' });
   } catch (error) {
