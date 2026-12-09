@@ -21,6 +21,8 @@ const server = http.createServer(app);
 app.set('trust proxy', 1);
 
 const baseOrigins = [
+  "https://peak.repliapp.work",
+  "https://www.peak.repliapp.work",
   "https://dsa-platform-frontend-jlafv07cb-tanush200s-projects.vercel.app",
   "https://dsa-platform-frontend-nu.vercel.app",
   "https://elix.it.com",
@@ -36,7 +38,8 @@ const isAllowedOrigin = (origin) => {
   const normalized = origin.replace(/\/+$/, '');
   const isLocalhost = /^http:\/\/(localhost|127\.0\.0\.1|10\.\d+\.\d+\.\d+)(:\d+)?$/.test(normalized);
   const isVercelPreview = /^https:\/\/dsa-platform-frontend-[a-z0-9-]+-tanush200s-projects\.vercel\.app$/.test(normalized);
-  return allowedOrigins.includes(normalized) || isVercelPreview || isLocalhost;
+  const isRepliapp = /^https:\/\/([a-z0-9-]+\.)?repliapp\.work$/.test(normalized);
+  return allowedOrigins.includes(normalized) || isVercelPreview || isRepliapp || isLocalhost;
 };
 
 logger.info({ allowedOrigins }, "CORS configuration initialized");
@@ -118,8 +121,26 @@ app.use(pinoHttp({
 }));
 
 app.use(compression());
-app.use(helmet());
+app.use(
+  helmet({
+    crossOriginResourcePolicy: { policy: 'cross-origin' },
+  })
+);
 
+const corsOptions = {
+  origin: function (origin, callback) {
+    if (isAllowedOrigin(origin)) {
+      callback(null, true);
+    } else {
+      logger.warn({ origin }, "CORS REJECTED: Unauthorized origin attempt");
+      callback(new Error(`CORS policy: This origin '${origin}' is not allowed.`));
+    }
+  },
+  credentials: true,
+  maxAge: 86400,
+};
+
+app.use(cors(corsOptions));
 
 const globalLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
@@ -127,7 +148,7 @@ const globalLimiter = rateLimit({
   message: { status: 'fail', message: 'Too many requests, please try again later' },
   standardHeaders: true,
   legacyHeaders: false,
-  skip: (req) => process.env.NODE_ENV !== 'production',
+  skip: (req) => req.method === 'OPTIONS' || process.env.NODE_ENV !== 'production',
 });
 app.use('/api/', globalLimiter);
 
@@ -138,24 +159,9 @@ const authLimiter = rateLimit({
   message: { status: 'fail', message: 'Too many authentication attempts, please try again in 15 minutes' },
   standardHeaders: true,
   legacyHeaders: false,
-  skip: (req) => process.env.NODE_ENV !== 'production',
+  skip: (req) => req.method === 'OPTIONS' || process.env.NODE_ENV !== 'production',
 });
 app.use('/api/auth', authLimiter);
-
-app.use(
-  cors({
-    origin: function (origin, callback) {
-      if (isAllowedOrigin(origin)) {
-        callback(null, true);
-      } else {
-        logger.warn({ origin }, "CORS REJECTED: Unauthorized origin attempt");
-        callback(new Error(`CORS policy: This origin '${origin}' is not allowed.`));
-      }
-    },
-    credentials: true,
-    maxAge: 86400,
-  })
-);
 app.use(cookieParser());
 app.use(express.json({ limit: '10kb' }));
 

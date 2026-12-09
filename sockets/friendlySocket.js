@@ -171,7 +171,7 @@ module.exports = function attachFriendlySocket(io) {
             const shortId = Math.random().toString(36).substr(2, 6).toUpperCase();
             const roomId = `friendly_${shortId}`;
 
-            const baseUrl = process.env.FRONTEND_URL || 'https://dsa-platform-frontend-jlafv07cb-tanush200s-projects.vercel.app';
+            const baseUrl = process.env.FRONTEND_URL || 'https://peak.repliapp.work';
             const inviteLink = `${baseUrl}/join/${shortId}`;
 
             const shareMessage = `I invite you to a 1v1 Friendly MCQ Duel on Elix. \n\nRoom Code: ${shortId} \nUplink: ${inviteLink}`;
