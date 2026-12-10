@@ -63,9 +63,19 @@ async function ensureSessionDoc(dateStr, slot) {
       ...times,
       questions: DEFAULT_GS_BANK,
     });
-  } else if (!session.questions || session.questions.length === 0) {
-    session.questions = DEFAULT_GS_BANK;
-    await session.save();
+  } else {
+    let needsSave = false;
+    if (!session.questions || session.questions.length === 0) {
+      session.questions = DEFAULT_GS_BANK;
+      needsSave = true;
+    }
+    if (!session.lobbyOpenAt || session.lobbyOpenAt.getTime() !== times.lobbyOpenAt.getTime()) {
+      session.lobbyOpenAt = times.lobbyOpenAt;
+      needsSave = true;
+    }
+    if (needsSave) {
+      await session.save();
+    }
   }
   return session;
 }
@@ -322,6 +332,23 @@ exports.joinSession = async (req, res) => {
       });
     }
 
+    const phase = getPhaseForSession(session, now);
+    if (phase === 'COUNTDOWN') {
+      return res.status(400).json({
+        code: 'LOBBY_NOT_OPEN',
+        message: 'Waiting lobby opens only 15 minutes before the session. Tokens cannot be deducted early.',
+        lobbyOpenAt: session.lobbyOpenAt,
+        startTime: session.startTime,
+      });
+    }
+    if (phase !== 'LOBBY') {
+      return res.status(400).json({
+        code: 'LOBBY_CLOSED',
+        message: 'Waiting lobby is closed because this quiz session has already started.',
+        startTime: session.startTime,
+      });
+    }
+
     let tokensSpent = 0;
     let resolvedMethod = entryMethod;
 
@@ -407,10 +434,10 @@ exports.getLobbyStatus = async (req, res) => {
     const now = new Date();
     const { sessionKey } = req.params;
     const [dateStr, slot] = String(sessionKey || '').split('_');
-    let session = await QuizSession.findOne({ sessionKey });
-    if (!session && dateStr && (slot === 'morning' || slot === 'evening')) {
-      session = await ensureSessionDoc(dateStr, slot);
-    }
+    const session =
+      dateStr && (slot === 'morning' || slot === 'evening')
+        ? await ensureSessionDoc(dateStr, slot)
+        : await QuizSession.findOne({ sessionKey });
     if (!session) return res.status(404).json({ message: 'Session not found' });
 
     const [entry, lobbyCount] = await Promise.all([

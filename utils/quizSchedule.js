@@ -43,7 +43,7 @@ function buildSessionTimes(dateStr, slot) {
     throw new Error(`Invalid session slot: ${slot}`);
   }
   const isMorning = slot === 'morning';
-  const lobbyOpenAt = istToUtcDate(dateStr, isMorning ? 9 : 18, 55, 0);
+  const lobbyOpenAt = istToUtcDate(dateStr, isMorning ? 9 : 18, 45, 0);
   const startTime = istToUtcDate(dateStr, isMorning ? 10 : 19, 0, 0);
   const endTime = istToUtcDate(dateStr, isMorning ? 10 : 19, 6, 0);
   const resultAt = istToUtcDate(dateStr, isMorning ? 10 : 19, 8, 0);
