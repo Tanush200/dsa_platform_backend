@@ -13,6 +13,10 @@ const ReferralSchema = new mongoose.Schema({
     required: true,
     unique: true
   },
+  tokensAwarded: {
+    type: Number,
+    default: 0
+  },
   eloAwarded: {
     type: Boolean,
     default: false

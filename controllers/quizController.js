@@ -564,8 +564,16 @@ exports.recordCheatStrike = async (req, res) => {
     const { sessionKey, reason } = req.body;
     if (!sessionKey) return res.status(400).json({ message: 'sessionKey is required' });
 
+    // Strikes only count while the quiz is running (30s grace for warnings queued offline).
+    const session = await QuizSession.findOne({ sessionKey });
+    const now = Date.now();
+    if (!session || now < session.startTime.getTime() || now > session.endTime.getTime() + 30000) {
+      return res.status(400).json({ message: 'This quiz is not running.' });
+    }
+
+    // A submitted entry is final, so a late strike can never wipe its score.
     const entry = await QuizEntry.findOneAndUpdate(
-      { sessionKey, userId: req.user._id, disqualified: false },
+      { sessionKey, userId: req.user._id, disqualified: false, submittedAt: null },
       { $inc: { cheatWarnings: 1 } },
       { new: true }
     );

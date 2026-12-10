@@ -129,6 +129,7 @@ router.post('/restore-account', async (req, res) => {
           isVerified: user.isVerified,
           fullName: user.fullName || '',
           age: user.age || null,
+          avatar: user.avatar || '',
           onboardingCompleted: Boolean(user.onboardingCompleted),
           tokens: user.tokens ?? 0,
           role: user.role,
@@ -158,6 +159,7 @@ router.post('/restore-account', async (req, res) => {
         isVerified: user.isVerified,
         fullName: user.fullName || '',
         age: user.age || null,
+        avatar: user.avatar || '',
         onboardingCompleted: Boolean(user.onboardingCompleted),
         tokens: user.tokens ?? 0,
         role: user.role,
@@ -327,6 +329,7 @@ router.put('/onboarding', auth, async (req, res) => {
         isVerified: user.isVerified,
         fullName: user.fullName,
         age: user.age,
+        avatar: user.avatar || '',
         onboardingCompleted: user.onboardingCompleted,
         tokens: user.tokens ?? 0,
         role: user.role,
@@ -336,6 +339,46 @@ router.put('/onboarding', auth, async (req, res) => {
   } catch (err) {
     console.error('Onboarding update error:', err);
     res.status(500).json({ message: 'Failed to save onboarding details' });
+  }
+});
+
+// Ids of the avatars bundled with the app (ElixMobile/components/Avatar.tsx).
+const AVATAR_IDS = ['fox', 'owl', 'tiger', 'panda', 'elephant', 'peacock', 'frog', 'cat', 'bear', 'rabbit', 'penguin', 'lion'];
+
+router.put('/profile', auth, async (req, res) => {
+  try {
+    const trimmedName = String(req.body?.fullName || '').trim();
+    const numericAge = Number(req.body?.age);
+    const avatar = String(req.body?.avatar || '');
+
+    if (trimmedName.length < 2 || trimmedName.length > 60) {
+      return res.status(400).json({ message: 'Please enter your full name (2-60 characters).' });
+    }
+    if (!Number.isInteger(numericAge) || numericAge < 10 || numericAge > 100) {
+      return res.status(400).json({ message: 'Please enter a valid age between 10 and 100.' });
+    }
+    if (avatar && !AVATAR_IDS.includes(avatar)) {
+      return res.status(400).json({ message: 'Please choose one of the available avatars.' });
+    }
+
+    const user = await User.findByIdAndUpdate(
+      req.user.id,
+      { fullName: trimmedName, age: numericAge, avatar },
+      { returnDocument: 'after' }
+    ).select('fullName age avatar');
+
+    if (!user) {
+      return res.status(404).json({ message: 'Account not found.' });
+    }
+    await del(`user:session:${req.user.id}`).catch(() => {});
+
+    res.json({
+      message: 'Profile updated',
+      user: { fullName: user.fullName, age: user.age, avatar: user.avatar },
+    });
+  } catch (err) {
+    console.error('Profile update error:', err);
+    res.status(500).json({ message: 'Failed to save your profile.' });
   }
 });
 

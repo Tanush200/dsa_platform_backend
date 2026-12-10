@@ -1,5 +1,5 @@
 const mongoose = require('mongoose');
-const crypto = require('crypto');
+const { newReferralCode } = require('../services/referralCode');
 const bcrypt = require('bcryptjs');
 
 const UserSchema = new mongoose.Schema({
@@ -136,6 +136,10 @@ const UserSchema = new mongoose.Schema({
     type: Number,
     default: null
   },
+  avatar: {
+    type: String,
+    default: ''
+  },
   onboardingCompleted: {
     type: Boolean,
     default: false
@@ -143,6 +147,18 @@ const UserSchema = new mongoose.Schema({
   tokens: {
     type: Number,
     default: 0
+  },
+  checkinStreak: {
+    type: Number,
+    default: 0
+  },
+  bestCheckinStreak: {
+    type: Number,
+    default: 0
+  },
+  lastCheckinDay: {
+    type: String, // IST calendar day, YYYY-MM-DD
+    default: null
   },
   loginBonusClaimed: {
     type: Boolean,
@@ -195,7 +211,7 @@ UserSchema.pre('save', async function () {
     this.password = await bcrypt.hash(this.password, 10);
   }
   if (!this.referralCode) {
-    this.referralCode = crypto.randomBytes(4).toString('hex').toUpperCase();
+    this.referralCode = await newReferralCode(this.constructor);
   }
 });
 

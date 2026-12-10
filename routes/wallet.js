@@ -8,6 +8,7 @@ const User = require('../models/User');
 const TokenTransaction = require('../models/TokenTransaction');
 const { TOKEN_PACKS } = require('../utils/quizSchedule');
 const { del } = require('../services/redis');
+const { checkinStatus, claimCheckin } = require('../services/dailyCheckin');
 
 router.use(noCache);
 
@@ -82,6 +83,37 @@ router.get('/balance', auth, async (req, res) => {
     });
   } catch (err) {
     res.status(500).json({ message: 'Failed to load wallet balance' });
+  }
+});
+
+/**
+ * GET /api/wallet/checkin
+ * Today's check-in state and streak.
+ */
+router.get('/checkin', auth, async (req, res) => {
+  try {
+    const user = await User.findById(req.user._id).select('tokens checkinStreak bestCheckinStreak lastCheckinDay');
+    if (!user) return res.status(404).json({ message: 'User not found' });
+    res.json(checkinStatus(user));
+  } catch (err) {
+    console.error('checkin status error:', err.message);
+    res.status(500).json({ message: 'Failed to load daily check-in.' });
+  }
+});
+
+/**
+ * POST /api/wallet/checkin
+ * Credits the daily token (and any 7-day bonus) once per IST day.
+ */
+router.post('/checkin', auth, async (req, res) => {
+  try {
+    const result = await claimCheckin(req.user._id);
+    if (!result) return res.status(404).json({ message: 'User not found' });
+    if (result.claimed) await del(`user:session:${req.user._id}`).catch(() => {});
+    res.json(result);
+  } catch (err) {
+    console.error('checkin claim error:', err.message);
+    res.status(500).json({ message: 'Could not claim today\'s token. Please try again.' });
   }
 });
 

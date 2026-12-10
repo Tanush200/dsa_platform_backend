@@ -1,14 +1,14 @@
+// A referral pays both people once, when a new account uses someone's code.
 const User = require('../models/User');
-const DuelProfile = require('../models/DuelProfile');
 const Referral = require('../models/Referral');
+const TokenTransaction = require('../models/TokenTransaction');
 const logger = require('../utils/logger');
+const { del } = require('./redis');
+const { cleanCode } = require('./referralCode');
 
-const ELO_REWARD = 50;
-const DOMAINS = ['cs', 'aptitude', 'gk', 'ece', 'me', 'ce', 'upsc'];
+const REFERRAL_REWARD = 100;
 
-/**
- * Normalizes emails for basic anti-fraud (like Gmail dot/plus tricks)
- */
+/** Treats dot and +tag variants of one Gmail address as the same person. */
 const normalizeEmail = (email) => {
   if (!email) return '';
   const [local, domain] = email.toLowerCase().split('@');
@@ -19,92 +19,69 @@ const normalizeEmail = (email) => {
   return `${base}@${domain}`;
 };
 
-/**
- * Awards Elo points to a user's profile across all domains
- */
-const awardElo = async (userId, attempt = 0) => {
+/** First name only: this is shown to people who are not signed in. */
+const displayName = (user) => String(user?.fullName || user?.username || 'a Peak player').trim().split(/[\s_]+/)[0];
+
+async function findReferrer(code) {
+  const referralCode = cleanCode(code);
+  if (referralCode.length !== 8) return null;
+  const referrer = await User.findOne({ referralCode });
+  return referrer && referrer.accountStatus !== 'pending_deletion' ? referrer : null;
+}
+
+async function processReferral(referredUser, code) {
+  const fail = (reason) => ({ success: false, reason });
+  if (!code) return fail('Enter a referral code.');
+
+  const referrer = await findReferrer(code);
+  if (!referrer) return fail('That referral code does not exist.');
+  if (String(referrer._id) === String(referredUser._id)) return fail('You cannot use your own code.');
+  if (referredUser.referredBy) return fail('You have already used a referral code.');
+  if (String(referrer.referredBy || '') === String(referredUser._id)) {
+    return fail('You cannot use the code of someone you invited.');
+  }
+  if (normalizeEmail(referrer.email) === normalizeEmail(referredUser.email)) {
+    logger.warn({ ref: referrer._id, user: referredUser._id }, 'Suspicious referral: email match');
+    return fail('This code cannot be used on this account.');
+  }
+
   try {
-    let profile = await DuelProfile.findOne({ user: userId });
-
-    if (!profile) {
-      profile = new DuelProfile({
-        user: userId,
-        elo: 1000 + ELO_REWARD,
-        survivalElo: 1000 + ELO_REWARD
-      });
-      DOMAINS.forEach(d => {
-        profile.domainStats.set(d, { elo: 1000 + ELO_REWARD });
-      });
-    } else {
-      profile.elo += ELO_REWARD;
-      profile.survivalElo += ELO_REWARD;
-      DOMAINS.forEach(d => {
-        const stats = profile.domainStats.get(d) || { elo: 1000 };
-        stats.elo += ELO_REWARD;
-        profile.domainStats.set(d, stats);
-      });
-    }
-
-    await profile.save();
+    // `referred` is unique, so only one request can ever get past this line.
+    await Referral.create({ referrer: referrer._id, referred: referredUser._id, tokensAwarded: REFERRAL_REWARD });
   } catch (err) {
-    if (err.name === 'VersionError' && attempt < 3) {
-      return awardElo(userId, attempt + 1);
-    }
+    if (err.code === 11000) return fail('You have already used a referral code.');
     throw err;
   }
-};
 
-/**
- * Processes a referral link between two users
- */
-const processReferral = async (referredUser, referralCode) => {
-  try {
-    if (!referralCode) return { success: false, reason: 'No code provided' };
+  const [joined, inviter] = await Promise.all([
+    User.findByIdAndUpdate(
+      referredUser._id,
+      { $set: { referredBy: referrer._id }, $inc: { tokens: REFERRAL_REWARD } },
+      { new: true }
+    ),
+    User.findByIdAndUpdate(
+      referrer._id,
+      { $inc: { tokens: REFERRAL_REWARD, referralCount: 1 } },
+      { new: true }
+    ),
+  ]);
 
-    const referrer = await User.findOne({ referralCode: referralCode.toUpperCase() });
-    if (!referrer) return { success: false, reason: 'Invalid referral code' };
+  const entry = (user, description) => ({
+    userId: user._id,
+    type: 'referral_bonus',
+    amount: REFERRAL_REWARD,
+    balanceAfter: user.tokens,
+    description,
+  });
+  await Promise.all([
+    TokenTransaction.create(entry(joined, `Referral bonus: joined with ${displayName(referrer)}'s code`)),
+    TokenTransaction.create(entry(inviter, `Referral bonus: ${displayName(referredUser)} joined with your code`)),
+    del(`user:session:${joined._id}`),
+    del(`user:session:${inviter._id}`),
+  ]).catch((err) => logger.error(err, 'Referral ledger or cache update failed'));
 
-    if (referrer._id.toString() === referredUser._id.toString()) {
-      return { success: false, reason: 'Self-referral detected' };
-    }
+  logger.info({ ref: referrer._id, user: referredUser._id }, 'Referral bonus awarded');
+  return { success: true, referrerName: displayName(referrer), reward: REFERRAL_REWARD, tokens: joined.tokens };
+}
 
-    const existing = await Referral.findOne({ referred: referredUser._id });
-    if (existing) return { success: false, reason: 'Referral already applied' };
-
-    const refEmail = normalizeEmail(referrer.email);
-    const userEmail = normalizeEmail(referredUser.email);
-    if (refEmail && userEmail && refEmail === userEmail) {
-      logger.warn({ ref: referrer._id, user: referredUser._id }, 'Suspicious referral: email match');
-      return { success: false, reason: 'Account security restriction' };
-    }
-
-    const referral = new Referral({
-      referrer: referrer._id,
-      referred: referredUser._id,
-      eloAwarded: true
-    });
-    await referral.save();
-
-    await awardElo(referrer._id);
-    await awardElo(referredUser._id);
-
-    referredUser.referredBy = referrer._id;
-    await referredUser.save();
-
-    referrer.referralCount = (referrer.referralCount || 0) + 1;
-    await referrer.save();
-
-    logger.info({ ref: referrer._id, user: referredUser._id }, 'Referral bonus awarded');
-    return { success: true, referrerName: referrer.username };
-
-  } catch (err) {
-    logger.error(err, 'Critical referral service failure');
-    throw err;
-  }
-};
-
-module.exports = {
-  processReferral,
-  awardElo,
-  normalizeEmail
-};
+module.exports = { REFERRAL_REWARD, processReferral, findReferrer, normalizeEmail, displayName };

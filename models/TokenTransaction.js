@@ -4,7 +4,7 @@ const TokenTransactionSchema = new mongoose.Schema({
   userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true, index: true },
   type: {
     type: String,
-    enum: ['login_bonus', 'google_play_topup', 'razorpay_topup', 'quiz_entry', 'quiz_reward', 'admin_adjustment'],
+    enum: ['login_bonus', 'google_play_topup', 'razorpay_topup', 'quiz_entry', 'quiz_reward', 'daily_checkin', 'referral_bonus', 'admin_adjustment'],
     required: true,
   },
   amount: { type: Number, required: true },

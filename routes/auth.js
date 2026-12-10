@@ -34,6 +34,7 @@ const formatAuthUser = (user) => ({
   isVerified: user.isVerified,
   fullName: user.fullName || '',
   age: user.age || null,
+  avatar: user.avatar || '',
   onboardingCompleted: Boolean(user.onboardingCompleted),
   tokens: user.tokens ?? 0,
   role: user.role,
@@ -93,6 +94,11 @@ router.post('/register', async (req, res) => {
       }
     }
 
+    // Check the code before creating anything, so a typo never costs the new user the bonus.
+    if (referralCode && !(await referralService.findReferrer(referralCode))) {
+      return res.status(400).json({ code: 'INVALID_REFERRAL', message: 'That referral code does not exist. Check it, or sign up without one.' });
+    }
+
     const finalUsername = trimmedUsername || await buildUniqueUsername('', normalizedEmail);
     const adminUser = isAdminEmail(normalizedEmail);
 
@@ -118,10 +124,13 @@ router.post('/register', async (req, res) => {
       status: 'completed'
     });
 
+    let referral = null;
     if (referralCode) {
-      await referralService.processReferral(user, referralCode).catch(err => {
+      referral = await referralService.processReferral(user, referralCode).catch(err => {
         console.error('Initial referral processing failed:', err);
+        return { success: false, reason: 'The referral bonus could not be added.' };
       });
+      if (referral.success) user.tokens = referral.tokens;
     }
 
     const token = jwt.sign({ id: user._id }, process.env.JWT_SECRET, { expiresIn: '7d' });
@@ -130,6 +139,7 @@ router.post('/register', async (req, res) => {
       message: 'Account created successfully.',
       token,
       isNewUser: true,
+      referral,
       user: formatAuthUser(user)
     });
   } catch (error) {
@@ -282,9 +292,11 @@ router.post('/google-login', async (req, res) => {
       });
 
       if (referralCode) {
-        await referralService.processReferral(user, referralCode).catch(err => {
+        const referral = await referralService.processReferral(user, referralCode).catch(err => {
           console.error('Initial referral processing failed:', err);
+          return null;
         });
+        if (referral?.success) user.tokens = referral.tokens;
       }
     } else {
       let dirty = false;
