@@ -200,8 +200,20 @@ const UserSchema = new mongoose.Schema({
   restoredAt: {
     type: Date,
     default: null
+  },
+  fcmTokens: {
+    type: [
+      {
+        token: { type: String, required: true, trim: true },
+        platform: { type: String, enum: ['android', 'ios', 'web'], default: 'android' },
+        updatedAt: { type: Date, default: Date.now },
+      },
+    ],
+    default: [],
   }
 }, { timestamps: true });
+
+UserSchema.index({ 'fcmTokens.token': 1 });
 
 UserSchema.pre('save', async function () {
   if (this.nickname === null || this.nickname === '') {

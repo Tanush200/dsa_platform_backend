@@ -30,6 +30,8 @@ const QuizSessionSchema = new mongoose.Schema({
   questions: { type: [QuizQuestionItemSchema], default: [] },
   resultsFinalized: { type: Boolean, default: false },
   rewardsDistributed: { type: Boolean, default: false },
+  lobbyPushSent: { type: Boolean, default: false },
+  resultPushSent: { type: Boolean, default: false },
   createdBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
 }, { timestamps: true });
 

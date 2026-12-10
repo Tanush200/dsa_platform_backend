@@ -25,5 +25,6 @@ router.post('/admin/session', auth, admin, quizController.adminUpsertSession);
 router.post('/admin/session/:sessionKey/finalize', auth, admin, quizController.adminFinalizeSession);
 router.post('/admin/notes', auth, admin, quizController.adminCreateNote);
 router.delete('/admin/notes/:id', auth, admin, quizController.adminDeleteNote);
+router.post('/admin/notify', auth, admin, quizController.adminSendNotification);
 
 module.exports = router;

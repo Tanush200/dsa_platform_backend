@@ -1145,5 +1145,34 @@ exports.adminDeleteNote = async (req, res) => {
   }
 };
 
+exports.adminSendNotification = async (req, res) => {
+  try {
+    const title = typeof req.body?.title === 'string' ? req.body.title.trim().slice(0, 100) : '';
+    const body = typeof req.body?.body === 'string' ? req.body.body.trim().slice(0, 240) : '';
+    const screen = ['home', 'ranking', 'wallet'].includes(req.body?.screen)
+      ? req.body.screen
+      : 'home';
+
+    if (!title || !body) {
+      return res.status(400).json({ message: 'title and body are required.' });
+    }
+
+    const { sendFcmToAllUsers } = require('../services/pushNotificationService');
+    const result = await sendFcmToAllUsers({
+      title,
+      body,
+      data: { screen, type: 'admin_broadcast' },
+    });
+
+    res.json({
+      message: `Notification dispatched to ${result.sent}/${result.total} devices.`,
+      ...result,
+    });
+  } catch (err) {
+    console.error('adminSendNotification error:', err.message);
+    res.status(500).json({ message: 'Failed to dispatch FCM notification.' });
+  }
+};
+
 module.exports.finalizeSessionResults = finalizeSessionResults;
 module.exports.ensureSessionDoc = ensureSessionDoc;

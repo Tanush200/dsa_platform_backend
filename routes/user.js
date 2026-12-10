@@ -516,6 +516,56 @@ router.put('/profile-meta', auth, async (req, res) => {
 });
 
 
+router.post('/fcm-token', auth, async (req, res) => {
+  try {
+    const rawToken = typeof req.body?.fcmToken === 'string' ? req.body.fcmToken.trim() : '';
+    const platform = ['android', 'ios', 'web'].includes(req.body?.platform)
+      ? req.body.platform
+      : 'android';
+
+    if (!rawToken || rawToken.length > 512) {
+      return res.status(400).json({ message: 'Valid fcmToken is required.' });
+    }
+
+    // Remove this device token from any other user or stale entry on this user
+    await User.updateMany(
+      { 'fcmTokens.token': rawToken },
+      { $pull: { fcmTokens: { token: rawToken } } }
+    );
+
+    await User.findByIdAndUpdate(req.user._id, {
+      $push: {
+        fcmTokens: {
+          $each: [{ token: rawToken, platform, updatedAt: new Date() }],
+          $slice: -5,
+        },
+      },
+    });
+
+    res.json({ success: true });
+  } catch (err) {
+    console.error('FCM token save error:', err.message);
+    res.status(500).json({ message: 'Failed to save notification token.' });
+  }
+});
+
+router.delete('/fcm-token', auth, async (req, res) => {
+  try {
+    const rawToken = typeof req.body?.fcmToken === 'string' ? req.body.fcmToken.trim() : '';
+    if (rawToken) {
+      await User.findByIdAndUpdate(req.user._id, {
+        $pull: { fcmTokens: { token: rawToken } },
+      });
+    } else {
+      await User.findByIdAndUpdate(req.user._id, { $set: { fcmTokens: [] } });
+    }
+    res.json({ success: true });
+  } catch (err) {
+    console.error('FCM token delete error:', err.message);
+    res.status(500).json({ message: 'Failed to remove notification token.' });
+  }
+});
+
 router.delete('/me', auth, async (req, res) => {
   try {
     const userId = req.user.id;
