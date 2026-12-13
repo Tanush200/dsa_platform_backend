@@ -1,7 +1,7 @@
+require('dotenv').config({ quiet: true });
 const express = require('express');
 const mongoose = require('mongoose');
 const cors = require('cors');
-const dotenv = require('dotenv');
 const helmet = require('helmet');
 const { rateLimit } = require('express-rate-limit');
 const cookieParser = require('cookie-parser');
@@ -11,9 +11,9 @@ const compression = require('compression');
 const pinoHttp = require('pino-http');
 const logger = require('./utils/logger');
 const errorHandler = require('./middleware/errorHandler');
+const hardenSocket = require('./utils/hardenSocket');
+const { sanitizeObjectInPlace } = require('./utils/sanitize');
 
-
-dotenv.config();
 
 const app = express();
 const server = http.createServer(app);
@@ -24,9 +24,7 @@ const baseOrigins = [
   "https://peak.repliapp.work",
   "https://www.peak.repliapp.work",
   "https://dsa-platform-frontend-jlafv07cb-tanush200s-projects.vercel.app",
-  "https://dsa-platform-frontend-nu.vercel.app",
-  "https://elix.it.com",
-  "https://www.elix.it.com"
+  "https://dsa-platform-frontend-nu.vercel.app"
 ];
 const allowedOrigins = process.env.CORS_ORIGINS
   ? [...new Set([...process.env.CORS_ORIGINS.split(',').map(o => o.trim().replace(/\/+$/, '')), ...baseOrigins])]
@@ -41,7 +39,7 @@ const isAllowedOrigin = (origin) => {
   return allowedOrigins.includes(normalized) || isVercelPreview || allowLocalDev;
 };
 
-logger.info({ allowedOrigins }, "CORS configuration initialized");
+logger.info(`CORS configured for ${allowedOrigins.length} origins`);
 
 
 const requiredEnv = ['JWT_SECRET', 'MONGODB_URI'];
@@ -66,6 +64,8 @@ const io = new Server(server, {
 });
 
 global.io = io;
+// Registered first so every later socket handler is wrapped.
+io.on('connection', hardenSocket);
 
 
 const botPatterns = [
@@ -76,46 +76,25 @@ const botPatterns = [
 ];
 
 
+const quietPaths = ['/api/health', '/favicon.ico', '/robots.txt', '/'];
+const requestLine = (req, res) => `${req.method} ${(req.originalUrl || req.url).split('?')[0]} ${res.statusCode}`;
+
 app.use(pinoHttp({
   logger,
-  serializers: {
-    req: (req) => ({
-      id: req.id,
-      method: req.method,
-      url: req.url,
-      headers: {
-        host: req.headers.host,
-        'user-agent': req.headers['user-agent'],
-        referer: req.headers.referer,
-        origin: req.headers.origin
-      }
-    }),
-    res: (res) => {
-      if (!res) return res;
-      const headers = {};
-      if (typeof res.getHeader === 'function') {
-        const contentType = res.getHeader('content-type');
-        const contentLength = res.getHeader('content-length');
-        if (contentType) headers['content-type'] = contentType;
-        if (contentLength) headers['content-length'] = contentLength;
-      }
-      return {
-        statusCode: res.statusCode,
-        headers
-      };
-    }
-  },
-  customSuccessMessage: (req, res) => `GRID_SYNC: ${req.method} ${req.url} - ${res.statusCode}`,
-  customErrorMessage: (req, res, err) => `GRID_BREACH: ${req.method} ${req.url} - ${res.statusCode}`,
-
+  serializers: { err: logger.serializeError },
+  customSuccessMessage: (req, res, responseTime) => `${requestLine(req, res)} ${Math.round(responseTime)}ms`,
+  customErrorMessage: (req, res, err) => `${requestLine(req, res)} - ${err.message}`,
   redact: ['req.headers.authorization', 'req.headers.cookie', 'res.headers["set-cookie"]'],
   autoLogging: {
-    ignore: (req) => botPatterns.some(p => p.test(req.path))
+    ignore: (req) =>
+      req.method === 'OPTIONS' ||
+      quietPaths.includes(req.url) ||
+      botPatterns.some(p => p.test(req.url))
   },
-  customLogLevel: function (req, res, err) {
-    if (res.statusCode >= 500 || err) return 'error';
+  customLogLevel: (req, res, err) => {
+    if (res.statusCode >= 500 || (err && res.statusCode < 400)) return 'error';
     if (res.statusCode >= 400) return 'warn';
-    return 'silent';
+    return 'info';
   }
 }));
 
@@ -173,46 +152,19 @@ const credentialActionLimiter = rateLimit({
 app.use('/api/auth/login', credentialActionLimiter);
 app.use('/api/auth/register', credentialActionLimiter);
 app.use('/api/auth/forgot-password', credentialActionLimiter);
+app.use('/api/auth/resend-verification', credentialActionLimiter);
 app.use('/api/auth/reset-password', credentialActionLimiter);
 app.use('/api/user/request-deletion', credentialActionLimiter);
 app.use('/api/user/restore-account', credentialActionLimiter);
 
-// In-place recursive NoSQL operator & null-byte sanitizer (Express 5 safe)
-function sanitizeObjectInPlace(target) {
-  if (!target || typeof target !== 'object') return;
-  if (Array.isArray(target)) {
-    for (let i = 0; i < target.length; i++) {
-      if (typeof target[i] === 'string') {
-        target[i] = target[i].replace(/\0/g, '');
-      } else {
-        sanitizeObjectInPlace(target[i]);
-      }
-    }
-    return;
-  }
-  for (const key of Object.keys(target)) {
-    if (key.startsWith('$') || key.includes('.')) {
-      delete target[key];
-      continue;
-    }
-    const val = target[key];
-    if (typeof val === 'string') {
-      target[key] = val.replace(/\0/g, '');
-    } else if (val && typeof val === 'object') {
-      sanitizeObjectInPlace(val);
-    }
-  }
-}
-
-app.use((req, res, next) => {
-  sanitizeObjectInPlace(req.body);
-  sanitizeObjectInPlace(req.query);
-  sanitizeObjectInPlace(req.params);
-  next();
-});
-
 app.use(cookieParser());
 app.use(express.json({ limit: '10kb' }));
+
+// Must run after body parsing, otherwise there is no body to sanitize.
+app.use((req, res, next) => {
+  sanitizeObjectInPlace(req.body);
+  next();
+});
 
 
 // Cache management - handled by individual routers or specifically grouped below
@@ -254,7 +206,7 @@ app.use('/api/wallet', noCache, require('./routes/wallet'));
 app.all('/*path', (req, res) => {
   const isBot = botPatterns.some(p => p.test(req.path));
   if (!isBot) {
-    logger.warn(`🔍 404 Attempted access to non-existent route: ${req.originalUrl}`);
+    logger.debug(`404 route not found: ${req.originalUrl}`);
   }
   res.status(404).json({
     status: 'fail',

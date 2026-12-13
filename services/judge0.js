@@ -1,3 +1,4 @@
+const logger = require('../utils/logger');
 const axios = require('axios');
 
 
@@ -39,7 +40,7 @@ async function submitCode({ code, language, stdin = "" }) {
         return response.data.token;
     } catch (err) {
         if (err.response) {
-            console.error('Judge0 400 Error Details:', err.response.data);
+            logger.error({ details: err.response.data }, 'Judge0 400 Error Details');
             throw new Error(`Judge0 API Error: ${JSON.stringify(err.response.data)}`);
         }
         throw err;

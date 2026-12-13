@@ -1,3 +1,4 @@
+const logger = require('../utils/logger');
 const Duel = require('../models/Duel');
 const DuelProblem = require('../models/DuelProblem');
 const { v4: uuidv4 } = require('uuid');
@@ -44,7 +45,7 @@ async function refreshCache() {
 
         problemCache = { ...newCache, lastUpdated: Date.now() };
     } catch (error) {
-        console.error('[Duel] Cache refresh failed:', error.message);
+        logger.error({ err: error }, '[Duel] Cache refresh failed');
     }
 }
 
@@ -82,8 +83,9 @@ module.exports = function attachDuelSocket(io) {
             }
 
             const User = require('../models/User');
-            const user = await User.findById(decoded.id).select('_id isVerified accountStatus');
+            const user = await User.findById(decoded.id).select('_id isVerified accountStatus passwordChangedAt');
             if (!user) return next(new Error('User identity not found in registry'));
+            if (require('../middleware/auth').isStaleToken(decoded, user)) return next(new Error('Session expired'));
             if (!user.isVerified) return next(new Error('Identity verification required'));
             if (user.accountStatus === 'pending_deletion') {
                 return next(new Error('Account is pending deletion'));
@@ -101,7 +103,7 @@ module.exports = function attachDuelSocket(io) {
         // console.log(`[Duel] Connected: ${socket.username} (${socket.id})`);
 
         socket.on('duel:joinQueue', async ({ mode = 'speed' } = {}) => {
-            const queue = queues[mode];
+            const queue = Object.hasOwn(queues, mode) ? queues[mode] : null;
             if (!queue) return socket.emit('duel:error', { message: 'Invalid mode' });
 
             const alreadyQueued = queue.find(p => p.userId === socket.userId);
@@ -186,7 +188,7 @@ module.exports = function attachDuelSocket(io) {
                     }, 900 * 1000);
 
                 } catch (err) {
-                    console.error('[Duel] Match creation error:', err.message);
+                    logger.error({ err }, '[Duel] Match creation error');
                     queue.unshift(player2, player1);
                     socket.emit('duel:error', { message: 'Failed to create match. Try again.' });
                 }
@@ -266,14 +268,14 @@ module.exports = function attachDuelSocket(io) {
                         }, 18000);
 
                     } catch (botErr) {
-                        console.error('[Duel Bot Fallback Error]', botErr.message);
+                        logger.error({ err: botErr }, '[Duel Bot Fallback Error]');
                     }
                 }, 4000);
             }
         });
 
         socket.on('duel:leaveQueue', ({ mode = 'speed' }) => {
-            const queue = queues[mode];
+            const queue = Object.hasOwn(queues, mode) ? queues[mode] : null;
             if (!queue) return;
             const idx = queue.findIndex(p => p.userId === socket.userId);
             if (idx !== -1) queue.splice(idx, 1);
@@ -292,7 +294,7 @@ module.exports = function attachDuelSocket(io) {
             });
         });
 
-        socket.on('duel:surrender', async ({ duelId, roomId }) => {
+        socket.on('duel:surrender', async ({ duelId }) => {
             try {
                 const duel = await Duel.findById(duelId);
                 if (!duel || duel.status !== 'active') return;
@@ -354,12 +356,12 @@ module.exports = function attachDuelSocket(io) {
 
                 await duel.save();
 
-                io.to(roomId).emit('duel:surrendered', {
+                io.to(duel.roomId).emit('duel:surrendered', {
                     surrenderedBy: socket.userId,
                     winner: winnerId
                 });
             } catch (err) {
-                console.error("Surrender Error:", err);
+                logger.error({ err }, 'Surrender Error');
                 socket.emit('duel:error', { message: 'Surrender failed' });
             }
         });

@@ -1,3 +1,4 @@
+const logger = require('../utils/logger');
 const express = require('express');
 const router = express.Router();
 const axios = require('axios');
@@ -20,7 +21,7 @@ function getPlayServiceAccountCredentials() {
     try {
       return JSON.parse(process.env.GOOGLE_PLAY_SERVICE_ACCOUNT);
     } catch (err) {
-      console.error('GOOGLE_PLAY_SERVICE_ACCOUNT_PARSE_ERROR:', err.message);
+      logger.error({ err }, 'GOOGLE_PLAY_SERVICE_ACCOUNT_PARSE_ERROR');
       return null;
     }
   }
@@ -96,7 +97,7 @@ router.get('/checkin', auth, async (req, res) => {
     if (!user) return res.status(404).json({ message: 'User not found' });
     res.json(checkinStatus(user));
   } catch (err) {
-    console.error('checkin status error:', err.message);
+    logger.error({ err }, 'checkin status error');
     res.status(500).json({ message: 'Failed to load daily check-in.' });
   }
 });
@@ -112,7 +113,7 @@ router.post('/checkin', auth, async (req, res) => {
     if (result.claimed) await del(`user:session:${req.user._id}`).catch(() => {});
     res.json(result);
   } catch (err) {
-    console.error('checkin claim error:', err.message);
+    logger.error({ err }, 'checkin claim error');
     res.status(500).json({ message: 'Could not claim today\'s token. Please try again.' });
   }
 });
@@ -185,7 +186,7 @@ router.post('/verify-play-purchase', auth, async (req, res) => {
       });
       playData = playRes.data;
     } catch (apiErr) {
-      console.error('Google Play verify API error:', apiErr.response?.data || apiErr.message);
+      logger.error({ err: apiErr, details: apiErr.response?.data }, 'Google Play verify API error');
       return res.status(400).json({
         code: 'PLAY_VERIFICATION_FAILED',
         message: 'Could not verify purchase with Google Play.',
@@ -203,7 +204,7 @@ router.post('/verify-play-purchase', auth, async (req, res) => {
     const updatedUser = await User.findByIdAndUpdate(
       req.user._id,
       { $inc: { tokens: selectedPack.tokens } },
-      { new: true }
+      { returnDocument: 'after' }
     );
 
     if (!updatedUser) {
@@ -229,7 +230,7 @@ router.post('/verify-play-purchase', auth, async (req, res) => {
         const reverted = await User.findByIdAndUpdate(
           req.user._id,
           { $inc: { tokens: -selectedPack.tokens } },
-          { new: true }
+          { returnDocument: 'after' }
         );
         return res.json({
           success: true,
@@ -256,7 +257,7 @@ router.post('/verify-play-purchase', auth, async (req, res) => {
       added: selectedPack.tokens,
     });
   } catch (err) {
-    console.error('verify-play-purchase error:', err.message);
+    logger.error({ err }, 'verify-play-purchase error');
     res.status(500).json({ message: 'Failed to process Google Play purchase.' });
   }
 });

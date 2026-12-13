@@ -10,7 +10,7 @@ const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
 const dotenv = require('dotenv');
 const logger = require('../utils/logger');
 
-dotenv.config();
+dotenv.config({ quiet: true });
 
 let cachedClient = null;
 

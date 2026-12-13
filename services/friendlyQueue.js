@@ -1,3 +1,4 @@
+const logger = require('../utils/logger');
 const activeTimers = new Map();
 
 function scheduleTimer(jobId, fn, delay) {
@@ -9,7 +10,7 @@ function scheduleTimer(jobId, fn, delay) {
     try {
       await fn();
     } catch (err) {
-      console.error(`[Friendly Queue] Timer ${jobId} failed:`, err);
+      logger.error({ err }, `[Friendly Queue] Timer ${jobId} failed`);
     }
   }, delay);
   activeTimers.set(jobId, handle);
@@ -44,7 +45,7 @@ async function addFriendlyEndMatchJob(data) {
       const { saveFriendlyMatchResult } = require('../workers/friendlyWorker');
       await runWithRetry(() => saveFriendlyMatchResult(data), 3, 1000);
     } catch (err) {
-      console.error('[Friendly Queue] Save Match failed after retries:', err);
+      logger.error({ err }, '[Friendly Queue] Save Match failed after retries');
     }
   });
 }

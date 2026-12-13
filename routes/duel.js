@@ -1,3 +1,4 @@
+const logger = require('../utils/logger');
 const express = require('express');
 const router = express.Router();
 const { auth, admin } = require('../middleware/auth');
@@ -10,7 +11,18 @@ const { recordSolve } = require('../services/userActivityService');
 
 const { v4: uuidv4 } = require('uuid');
 const { runAllTestCases } = require('../services/judge0');
-const { getJson, setJson, del } = require('../services/redis');
+const { redis, getJson, setJson, del } = require('../services/redis');
+const rateLimit = require('express-rate-limit');
+
+// Every run costs Judge0 credits.
+const judgeLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    limit: 10,
+    keyGenerator: (req) => String(req.user.id),
+    message: { message: 'Too many code runs. Wait a minute and try again.' },
+    standardHeaders: true,
+    legacyHeaders: false,
+});
 
 function sanitizeDuelProblemForPlayer(problem, isAdmin) {
     if (!problem) return problem;
@@ -64,7 +76,7 @@ router.get('/leaderboard', async (req, res) => {
             .populate('user', 'nickname');
         return res.json(top);
     } catch (err) {
-        console.log(err);
+        logger.error({ err }, 'duel error');
         return res.status(500).json({ message: 'Server error' });
     }
 });
@@ -76,7 +88,7 @@ router.get('/profile/me', auth, async (req, res) => {
         const profile = await getOrCreateProfile(req.user.id);
         res.json(profile);
     } catch (err) {
-        console.log(err);
+        logger.error({ err }, 'duel error');
         return res.status(500).json({ message: 'Server error' });
     }
 });
@@ -87,7 +99,7 @@ router.get('/profile/:userId', auth, async (req, res) => {
         if (!profile) return res.status(404).json({ message: 'Profile not found' });
         return res.json(profile);
     } catch (err) {
-        console.log(err);
+        logger.error({ err }, 'duel error');
         return res.status(500).json({ message: 'Server error' });
     }
 });
@@ -103,7 +115,7 @@ router.get('/history', auth, async (req, res) => {
             .lean();
         res.json(duels);
     } catch (err) {
-        console.log(err);
+        logger.error({ err }, 'duel error');
         return res.status(500).json({ message: 'Server error' });
     }
 });
@@ -117,7 +129,7 @@ router.get('/problems/all', auth, async (req, res) => {
         const problems = await DuelProblem.find(filter).sort({ createdAt: -1 }).lean();
         res.json(problems.map(p => sanitizeDuelProblemForPlayer(p, isAdmin)));
     } catch (err) {
-        console.log(err);
+        logger.error({ err }, 'duel error');
         return res.status(500).json({ message: 'Server error' });
     }
 });
@@ -133,7 +145,7 @@ router.get('/problems/:problemId', auth, async (req, res) => {
         }
         res.json(sanitizeDuelProblemForPlayer(problem, isAdmin));
     } catch (err) {
-        console.log(err);
+        logger.error({ err }, 'duel error');
         return res.status(500).json({ message: 'Server error' });
     }
 });
@@ -145,7 +157,7 @@ router.post('/problems', [auth, admin], async (req, res) => {
         await problem.save();
         res.status(201).json(problem);
     } catch (err) {
-        console.log(err);
+        logger.error({ err }, 'duel error');
         return res.status(500).json({ message: 'Server error' });
     }
 });
@@ -156,12 +168,12 @@ router.put('/problems/:problemId', [auth, admin], async (req, res) => {
         const problem = await DuelProblem.findByIdAndUpdate(
             req.params.problemId,
             pickAllowedFields(req.body, DUEL_PROBLEM_FIELDS),
-            { new: true, runValidators: true }
+            { returnDocument: 'after', runValidators: true }
         );
         if (!problem) return res.status(404).json({ message: 'Problem not found' });
         res.json(problem);
     } catch (err) {
-        console.log(err);
+        logger.error({ err }, 'duel error');
         return res.status(500).json({ message: 'Server error' });
     }
 });
@@ -173,7 +185,7 @@ router.delete('/problems/:problemId', [auth, admin], async (req, res) => {
         if (!problem) return res.status(404).json({ message: 'Problem not found' });
         res.json({ message: 'Problem deleted' });
     } catch (err) {
-        console.log(err);
+        logger.error({ err }, 'duel error');
         return res.status(500).json({ message: 'Server error' });
     }
 });
@@ -187,7 +199,7 @@ router.patch('/problems/:problemId/toggle', [auth, admin], async (req, res) => {
         await problem.save();
         res.json({ message: `Problem ${problem.active ? 'activated' : 'deactivated'}`, problem });
     } catch (err) {
-        console.log(err);
+        logger.error({ err }, 'duel error');
         return res.status(500).json({ message: 'Server error' });
     }
 });
@@ -205,7 +217,7 @@ router.post('/problems/:problemId/testcases', [auth, admin], async (req, res) =>
         await problem.save();
         res.status(201).json(problem);
     } catch (err) {
-        console.log(err);
+        logger.error({ err }, 'duel error');
         return res.status(500).json({ message: 'Server error' });
     }
 });
@@ -221,7 +233,7 @@ router.delete('/problems/:problemId/testcases/:tcId', [auth, admin], async (req,
         await problem.save();
         res.json({ message: 'Test case deleted', problem });
     } catch (err) {
-        console.log(err);
+        logger.error({ err }, 'duel error');
         return res.status(500).json({ message: 'Server error' });
     }
 });
@@ -248,13 +260,13 @@ router.get('/:id', auth, verifyGate, async (req, res) => {
         }
         res.json(duel);
     } catch (err) {
-        console.log(err);
+        logger.error({ err }, 'duel error');
         return res.status(500).json({ message: 'Server error' });
     }
 });
 
 
-router.post('/:id/run', auth, verifyGate, async (req, res) => {
+router.post('/:id/run', auth, verifyGate, judgeLimiter, async (req, res) => {
     try {
         const { code, language } = req.body;
         if (typeof code !== 'string' || !code || typeof language !== 'string' || !language) {
@@ -308,14 +320,19 @@ router.post('/:id/run', auth, verifyGate, async (req, res) => {
             )
         });
     } catch (err) {
-        console.log(err);
+        logger.error({ err }, 'duel error');
         return res.status(500).json({ message: 'Server error' });
     }
 });
 
 
-router.post('/:id/submit', auth, verifyGate, async (req, res) => {
+router.post('/:id/submit', auth, verifyGate, judgeLimiter, async (req, res) => {
+    // One submission per duel at a time, so parallel requests cannot pay the ELO twice.
+    const lockKey = `lock:duel-submit:${req.params.id}`;
+    let locked = false;
     try {
+        locked = (await redis.set(lockKey, '1', 'PX', 120000, 'NX')) === 'OK';
+        if (!locked) return res.status(409).json({ message: 'A submission is already being checked. Try again.' });
         const duel = await Duel.findById(req.params.id).populate('problem');
         if (!duel) return res.status(404).json({ message: 'Duel not found' });
         if (duel.status !== 'active') return res.status(400).json({ message: 'Duel is not active' });
@@ -332,7 +349,9 @@ router.post('/:id/submit', auth, verifyGate, async (req, res) => {
         let verifiedRun = await getJson(verifyKey).catch(() => null);
 
         // If client sent raw code instead of running /run first, verify directly on Judge0
-        if (!verifiedRun?.passed && typeof req.body?.code === 'string' && typeof req.body?.language === 'string') {
+        // A problem without test cases would otherwise "pass" any code.
+        if (!verifiedRun?.passed && typeof req.body?.code === 'string' && typeof req.body?.language === 'string'
+            && req.body.code.length <= 50000 && duel.problem?.testCases?.length) {
             let finalCodeToRun = req.body.code;
             if (duel.problem?.wrapperCode?.[req.body.language]) {
                 finalCodeToRun = duel.problem.wrapperCode[req.body.language].replace('{{USER_CODE}}', req.body.code);
@@ -428,8 +447,10 @@ router.post('/:id/submit', auth, verifyGate, async (req, res) => {
         res.json({ message: 'Submission recorded', duel });
 
     } catch (err) {
-        console.log(err);
+        logger.error({ err }, 'duel error');
         return res.status(500).json({ message: 'Server error' });
+    } finally {
+        if (locked) await del(lockKey).catch(() => {});
     }
 });
 

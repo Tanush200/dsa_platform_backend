@@ -1,3 +1,4 @@
+const logger = require('../utils/logger');
 // Daily check-in: 1 token per IST day, plus a bonus on every 7th day of an unbroken streak.
 const User = require('../models/User');
 const TokenTransaction = require('../models/TokenTransaction');
@@ -52,7 +53,7 @@ async function claimCheckin(userId, now = Date.now()) {
       $max: { bestCheckinStreak: streak },
       $inc: { tokens: rewardFor(streak) },
     },
-    { new: true }
+    { returnDocument: 'after' }
   );
   if (!updated) {
     const latest = await User.findById(userId).select('tokens checkinStreak bestCheckinStreak lastCheckinDay');
@@ -63,7 +64,7 @@ async function claimCheckin(userId, now = Date.now()) {
   const bonus = bonusFor(streak);
   const entry = (amount, balanceAfter, description) =>
     TokenTransaction.create({ userId, type: 'daily_checkin', amount, balanceAfter, description })
-      .catch((err) => console.error('checkin ledger error:', err.message));
+      .catch((err) => logger.error({ err }, 'checkin ledger error'));
   await entry(CHECKIN_REWARD, updated.tokens - bonus, `Daily check-in, day ${streak}`);
   if (bonus) await entry(bonus, updated.tokens, `${streak}-day streak bonus`);
 

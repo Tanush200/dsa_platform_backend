@@ -1,3 +1,4 @@
+const logger = require('../utils/logger');
 const DuelProfile = require('../models/DuelProfile');
 
 /**
@@ -46,7 +47,7 @@ async function getPercentile(userId, mode = 'survival') {
             totalPlayers
         };
     } catch (error) {
-        console.error('Error calculating percentile:', error);
+        logger.error({ err: error }, 'Error calculating percentile');
         return { percentile: 0, beatenCount: 0, totalPlayers: 0 };
     }
 }

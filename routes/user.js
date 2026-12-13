@@ -1,3 +1,4 @@
+const logger = require('../utils/logger');
 const express = require('express');
 const router = express.Router();
 const jwt = require('jsonwebtoken');
@@ -17,9 +18,11 @@ const isSafeHttpUrl = (val) => {
 
 
 router.use(noCache);
+const { ADMIN_EMAILS } = require('../utils/adminEmails');
+const { sendVerificationLink } = require('../services/verificationService');
 
 const User = require('../models/User');
-const { auth, admin } = require('../middleware/auth');
+const { auth, admin, verifySessionToken, isStaleToken } = require('../middleware/auth');
 const { del } = require('../services/redis');
 const {
   RETENTION_DAYS,
@@ -34,9 +37,10 @@ async function resolveVerifiedUser(req) {
   const bearer = req.header('Authorization')?.split(' ')[1];
   if (bearer) {
     try {
-      const decoded = jwt.verify(bearer, process.env.JWT_SECRET, { algorithms: ['HS256'] });
+      const decoded = verifySessionToken(bearer);
       const user = await User.findById(decoded.id);
       if (!user) return { errorStatus: 404, errorMessage: 'Account not found.' };
+      if (isStaleToken(decoded, user)) throw new Error('stale');
       return { user, via: 'token' };
     } catch {
       return { errorStatus: 401, errorMessage: 'Session expired. Please use email and password.' };
@@ -100,7 +104,7 @@ router.post('/request-deletion', async (req, res) => {
       record: formatDeletionRecord(user),
     });
   } catch (err) {
-    console.error('Request deletion error:', err);
+    logger.error({ err }, 'Request deletion error');
     res.status(500).json({ message: 'Failed to schedule account deletion.' });
   }
 });
@@ -117,6 +121,9 @@ router.post('/restore-account', async (req, res) => {
     }
 
     const { user } = resolved;
+    if (!user.isVerified) {
+      return res.status(403).json({ code: 'EMAIL_NOT_VERIFIED', email: user.email, message: 'Verify your email before signing in.' });
+    }
     if (user.accountStatus !== 'pending_deletion') {
       const token = jwt.sign({ id: user._id }, process.env.JWT_SECRET, { expiresIn: '7d' });
       return res.json({
@@ -168,7 +175,7 @@ router.post('/restore-account', async (req, res) => {
       },
     });
   } catch (err) {
-    console.error('Restore account error:', err);
+    logger.error({ err }, 'Restore account error');
     res.status(500).json({ message: 'Failed to restore account.' });
   }
 });
@@ -211,7 +218,7 @@ router.get('/admin/deletion-requests', auth, admin, async (req, res) => {
       },
     });
   } catch (err) {
-    console.error('Admin deletion requests list error:', err);
+    logger.error({ err }, 'Admin deletion requests list error');
     res.status(500).json({ message: 'Failed to load deletion requests.' });
   }
 });
@@ -235,7 +242,7 @@ router.post('/admin/deletion-requests/:userId/restore', auth, admin, async (req,
       record: formatDeletionRecord(user),
     });
   } catch (err) {
-    console.error('Admin restore account error:', err);
+    logger.error({ err }, 'Admin restore account error');
     res.status(500).json({ message: 'Failed to restore account.' });
   }
 });
@@ -259,7 +266,7 @@ router.delete('/admin/deletion-requests/:userId', auth, admin, async (req, res) 
     await permanentlyDeleteUser(req.params.userId);
     res.json({ message: `User ${target.email} permanently deleted.` });
   } catch (err) {
-    console.error('Admin immediate purge error:', err);
+    logger.error({ err }, 'Admin immediate purge error');
     res.status(500).json({ message: 'Failed to purge user account.' });
   }
 });
@@ -337,7 +344,7 @@ router.put('/onboarding', auth, async (req, res) => {
       },
     });
   } catch (err) {
-    console.error('Onboarding update error:', err);
+    logger.error({ err }, 'Onboarding update error');
     res.status(500).json({ message: 'Failed to save onboarding details' });
   }
 });
@@ -377,7 +384,7 @@ router.put('/profile', auth, async (req, res) => {
       user: { fullName: user.fullName, age: user.age, avatar: user.avatar },
     });
   } catch (err) {
-    console.error('Profile update error:', err);
+    logger.error({ err }, 'Profile update error');
     res.status(500).json({ message: 'Failed to save your profile.' });
   }
 });
@@ -448,6 +455,16 @@ router.put('/email', auth, async (req, res) => {
       return res.status(400).json({ message: 'Valid email is required' });
     }
 
+    // Changing the sign-in address takes over the account, so prove knowledge of the password.
+    const current = await User.findById(req.user.id);
+    if (typeof req.body.password !== 'string' || !current || !(await current.comparePassword(req.body.password))) {
+      return res.status(403).json({ message: 'Enter your current password to change your email.' });
+    }
+    const reserved = [current.email, cleanEmail].some((e) => ADMIN_EMAILS.has(e));
+    if (reserved) {
+      return res.status(400).json({ message: 'This email address cannot be used.' });
+    }
+
     const existingUser = await User.findOne({ email: cleanEmail, _id: { $ne: req.user.id } });
     if (existingUser) {
       return res.status(400).json({ message: 'Email already in use' });
@@ -466,12 +483,14 @@ router.put('/email', auth, async (req, res) => {
       await del(`user:session:${req.user.id}`).catch(() => { });
     }
 
+    if (user) await sendVerificationLink(user);
+
     res.json({
       message: 'Uplink updated. Please verify your new address via your dashboard or inbox.',
       user
     });
   } catch (err) {
-    console.error("Email update error:", err);
+    logger.error({ err }, 'Email update error');
     res.status(500).json({ message: 'Server error' });
   }
 });
@@ -510,7 +529,7 @@ router.put('/profile-meta', auth, async (req, res) => {
 
     res.json(user);
   } catch (err) {
-    console.error('Profile meta update error:', err);
+    logger.error({ err }, 'Profile meta update error');
     res.status(500).json({ message: 'Server error' });
   }
 });
@@ -544,7 +563,7 @@ router.post('/fcm-token', auth, async (req, res) => {
 
     res.json({ success: true });
   } catch (err) {
-    console.error('FCM token save error:', err.message);
+    logger.error({ err }, 'FCM token save error');
     res.status(500).json({ message: 'Failed to save notification token.' });
   }
 });
@@ -561,7 +580,7 @@ router.delete('/fcm-token', auth, async (req, res) => {
     }
     res.json({ success: true });
   } catch (err) {
-    console.error('FCM token delete error:', err.message);
+    logger.error({ err }, 'FCM token delete error');
     res.status(500).json({ message: 'Failed to remove notification token.' });
   }
 });
@@ -587,7 +606,7 @@ router.delete('/me', auth, async (req, res) => {
 
     res.json({ message: 'Identity purged from the Arena. Your data has been erased.' });
   } catch (err) {
-    console.error("Erasure failure:", err);
+    logger.error({ err }, 'Erasure failure');
     res.status(500).json({ message: 'Failed to purge identity. Critical system error.' });
   }
 });
@@ -667,7 +686,7 @@ router.get('/profile/:nickname', async (req, res) => {
       }
     });
   } catch (err) {
-    console.error('Public profile error:', err);
+    logger.error({ err }, 'Public profile error');
     res.status(500).json({ message: 'Server error' });
   }
 });

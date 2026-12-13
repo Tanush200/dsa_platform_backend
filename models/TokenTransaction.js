@@ -1,3 +1,4 @@
+const logger = require('../utils/logger');
 const mongoose = require('mongoose');
 
 const TokenTransactionSchema = new mongoose.Schema({
@@ -48,7 +49,7 @@ TokenTransaction.ensurePlayTokenPartialIndex = async function ensurePlayTokenPar
     );
     await TokenTransaction.syncIndexes();
   } catch (err) {
-    console.error('ensurePlayTokenPartialIndex warning:', err.message);
+    logger.error({ err }, 'ensurePlayTokenPartialIndex warning');
   }
 };
 

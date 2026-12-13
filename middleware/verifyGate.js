@@ -1,3 +1,4 @@
+const logger = require('../utils/logger');
 function verifyGate(req, res, next) {
   if (!req.user) {
     return res.status(401).json({ message: 'Authentication required.' });
@@ -21,7 +22,7 @@ function verifyGate(req, res, next) {
       next();
     })
     .catch(err => {
-      console.error("verifyGate Middleware Error:", err);
+      logger.error({ err }, 'verifyGate Middleware Error');
       res.status(500).json({ message: 'Server error during verification check.' });
     });
 }

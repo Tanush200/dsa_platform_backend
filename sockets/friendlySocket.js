@@ -153,8 +153,9 @@ module.exports = function attachFriendlySocket(io) {
             }
 
             const User = require('../models/User');
-            const user = await User.findById(decoded.id).select('_id nickname isVerified accountStatus');
+            const user = await User.findById(decoded.id).select('_id nickname isVerified accountStatus passwordChangedAt');
             if (!user) return next(new Error('User identity not found in registry'));
+            if (require('../middleware/auth').isStaleToken(decoded, user)) return next(new Error('Session expired'));
             if (!user.isVerified) return next(new Error('Identity verification required'));
             if (user.accountStatus === 'pending_deletion') {
                 return next(new Error('Account is pending deletion'));
@@ -182,8 +183,8 @@ module.exports = function attachFriendlySocket(io) {
             const roomData = {
                 id: roomId,
                 shortId: shortId,
-                mode: mode || 'speed',
-                domain: domain || 'cs',
+                mode: typeof mode === 'string' ? mode.slice(0, 20) : 'speed',
+                domain: typeof domain === 'string' && /^[a-z]{2,10}$/.test(domain) ? domain : 'cs',
                 status: 'waiting',
                 players: {
                     [socket.userId]: {
@@ -271,7 +272,7 @@ module.exports = function attachFriendlySocket(io) {
         socket.on('friendly:ready', async ({ roomId }) => {
             if (!roomId) return;
             const room = await getJson(REDIS_FRIENDLY_PREFIX + roomId);
-            if (!room || !room.players[socket.userId]) return;
+            if (!room || !room.players[socket.userId] || room.status !== 'waiting') return;
 
             room.players[socket.userId].ready = true;
 

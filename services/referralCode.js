@@ -24,7 +24,7 @@ async function ensureReferralCode(User, user) {
       const updated = await User.findOneAndUpdate(
         { _id: user._id, referralCode: user.referralCode || null },
         { $set: { referralCode: code } },
-        { new: true }
+        { returnDocument: 'after' }
       );
       if (updated) return updated.referralCode;
       const latest = await User.findById(user._id).select('referralCode');

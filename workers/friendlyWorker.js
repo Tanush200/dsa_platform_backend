@@ -1,3 +1,4 @@
+const logger = require('../utils/logger');
 const { getJson } = require('../services/redis');
 const Duel = require('../models/Duel');
 
@@ -5,7 +6,7 @@ async function handleFriendlyQuestionTimeout({ roomId, userId, qIndex }) {
   const { evaluateFriendlyAnswer } = require('../sockets/friendlySocket');
   const room = await getJson(`friendly:duel:${roomId}`);
   if (room && room.players[userId]?.qIndex === qIndex) {
-    console.log(`[Friendly] Timeout for user ${userId} in room ${roomId}`);
+    logger.info(`[Friendly] Timeout for user ${userId} in room ${roomId}`);
     await evaluateFriendlyAnswer(roomId, userId, undefined, global.io);
   }
 }
@@ -23,14 +24,14 @@ async function saveFriendlyMatchResult({ roomId, winnerId, mode, shortId, player
       roomId: shortId,
     });
     await duel.save();
-    console.log(`[Friendly Worker] Duel saved: ${roomId}`);
+    logger.info(`[Friendly Worker] Duel saved: ${roomId}`);
   } catch (err) {
-    console.error('[Friendly Worker] Save Error:', err.message);
+    logger.error({ err }, '[Friendly Worker] Save Error');
     throw err;
   }
 }
 
-console.log('Friendly Worker started successfully (in-memory mode)');
+logger.info('Friendly Worker started successfully (in-memory mode)');
 
 module.exports = {
   handleFriendlyQuestionTimeout,

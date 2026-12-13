@@ -1,3 +1,4 @@
+const logger = require('../utils/logger');
 const { messaging } = require('../lib/firebaseAdmin');
 const User = require('../models/User');
 
@@ -61,7 +62,7 @@ async function sendFcmMulticast({ tokens, title, body, data = {} }) {
         }
       });
     } catch (err) {
-      console.error('[FCM] sendEachForMulticast error:', err.message);
+      logger.error({ err }, '[FCM] sendEachForMulticast error');
       failed += batch.length;
     }
   }
@@ -71,7 +72,7 @@ async function sendFcmMulticast({ tokens, title, body, data = {} }) {
       { 'fcmTokens.token': { $in: invalidTokens } },
       { $pull: { fcmTokens: { token: { $in: invalidTokens } } } }
     ).catch((err) => {
-      console.error('[FCM] Prune invalid tokens error:', err.message);
+      logger.error({ err }, '[FCM] Prune invalid tokens error');
     });
   }
 

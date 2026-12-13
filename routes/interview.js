@@ -71,7 +71,7 @@ router.put('/:id', auth, async (req, res) => {
     interviewQuestion = await InterviewQuestion.findByIdAndUpdate(
       req.params.id,
       { $set: { stack, question, answer, language: lang, codeSnippet } },
-      { new: true }
+      { returnDocument: 'after' }
     );
 
     res.json(interviewQuestion);

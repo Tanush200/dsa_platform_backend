@@ -1,3 +1,4 @@
+const logger = require('../utils/logger');
 const Clan = require('../models/Clan');
 const User = require('../models/User');
 const ClanInvite = require('../models/ClanInvite');
@@ -99,7 +100,7 @@ exports.createClan = async (req, res) => {
 
         res.status(201).json({ status: 'success', data: clan });
     } catch (err) {
-        console.error(err);
+        logger.error({ err }, 'clanController error');
         res.status(500).json({ message: 'Error creating clan.' });
     }
 };
@@ -191,8 +192,8 @@ exports.getClanLeaderboard = async (req, res) => {
             });
         }
 
-        const page = parseInt(req.query.page) || 1;
-        const limit = parseInt(req.query.limit) || 20;
+        const page = Math.max(1, parseInt(req.query.page) || 1);
+        const limit = Math.min(50, Math.max(1, parseInt(req.query.limit) || 20));
         const skip = (page - 1) * limit;
 
         const totalClans = await Clan.countDocuments();
@@ -479,7 +480,7 @@ exports.getClanMessages = async (req, res) => {
         const targetClanId = id.toString();
 
         if (userClanId !== targetClanId) {
-            console.error(`[Comms Auth Failure] User: ${userId}, UserClan: ${userClanId}, TargetClan: ${targetClanId}`);
+            logger.error(`[Comms Auth Failure] User: ${userId}, UserClan: ${userClanId}, TargetClan: ${targetClanId}`);
             return res.status(403).json({
                 message: 'Unauthorized. You are not a member of this division.',
                 details: process.env.NODE_ENV === 'development' ? { userClanId, targetClanId } : undefined
@@ -567,7 +568,7 @@ exports.getClanIntel = async (req, res) => {
             }
         });
     } catch (err) {
-        console.error(err);
+        logger.error({ err }, 'clanController error');
         res.status(500).json({ message: 'Error synthesizing divisional intel.' });
     }
 };

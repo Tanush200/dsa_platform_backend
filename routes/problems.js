@@ -9,7 +9,7 @@ router.get('/', [auth, setCache(3600)], async (req, res) => {
     const problems = await Problem.find().sort({ order: 1, createdAt: 1 }).lean();
     res.json(problems);
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    (res.err = error, res.status(500).json({ error: 'Server error' }));
   }
 });
 
@@ -23,7 +23,7 @@ router.post('/', [auth, admin], async (req, res) => {
     await newProblem.save();
     res.status(201).json(newProblem);
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    (res.err = error, res.status(500).json({ error: 'Server error' }));
   }
 });
 
@@ -47,7 +47,7 @@ router.post('/reorder', [auth, admin], async (req, res) => {
     }
     res.json({ message: 'Order updated' });
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    (res.err = error, res.status(500).json({ error: 'Server error' }));
   }
 });
 
@@ -66,11 +66,11 @@ router.put('/:id', [auth, admin], async (req, res) => {
     const updatedProblem = await Problem.findByIdAndUpdate(
       req.params.id,
       { $set: allowedUpdates },
-      { new: true, returnDocument: 'after' }
+      { returnDocument: 'after' }
     );
     res.json(updatedProblem);
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    (res.err = error, res.status(500).json({ error: 'Server error' }));
   }
 });
 
@@ -80,7 +80,7 @@ router.delete('/:id', [auth, admin], async (req, res) => {
     await Problem.findByIdAndDelete(req.params.id);
     res.json({ message: 'Problem deleted' });
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    (res.err = error, res.status(500).json({ error: 'Server error' }));
   }
 });
 

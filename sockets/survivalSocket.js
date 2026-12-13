@@ -172,7 +172,7 @@ async function triggerMatchStart(roomId, io) {
             await nextQuestion(roomId, uid, io);
         }
     } catch (err) {
-        console.error("Match Start error:", err);
+        logger.error({ err }, 'Match Start error');
     } finally {
         if (lockAcquired) await releaseLock(roomId);
     }
@@ -212,7 +212,7 @@ async function handleGlobalTimeOut(roomId, io) {
 
         await endDuel(roomId, winnerId, io, duel);
     } catch (err) {
-        console.error("Global Timeout error:", err);
+        logger.error({ err }, 'Global Timeout error');
     } finally {
         await releaseLock(roomId);
     }
@@ -279,7 +279,7 @@ async function nextQuestion(roomId, userId, io) {
             await runBotTurn(roomId, userId, io);
         }
     } catch (err) {
-        console.error("Next Question error:", err);
+        logger.error({ err }, 'Next Question error');
     } finally {
         if (lockAcquired) await releaseLock(roomId);
     }
@@ -418,7 +418,7 @@ async function evaluateAnswer(roomId, userId, selectedOptionIndex, io) {
             }
         }
     } catch (err) {
-        console.error("Evaluate error:", err);
+        logger.error({ err }, 'Evaluate error');
     } finally {
         if (lockAcquired) await releaseLock(roomId);
     }
@@ -485,7 +485,7 @@ async function checkWinConditions(roomId, io, existingDuel = null) {
             }
         }
     } catch (err) {
-        console.error("Win condition check error:", err);
+        logger.error({ err }, 'Win condition check error');
     } finally {
         if (lockAcquired) await releaseLock(roomId);
     }
@@ -529,7 +529,7 @@ async function endDuel(roomId, winnerId, io, existingDuel = null) {
             players: duelData.players
         });
     } catch (e) {
-        console.error('Error enqueuing match result', e);
+        logger.error({ err: e }, 'Error enqueuing match result');
     }
     await del(REDIS_DUEL_PREFIX + roomId);
 }
@@ -778,8 +778,9 @@ module.exports = function attachSurvivalSocket(io) {
             }
 
             const User = require('../models/User');
-            const user = await User.findById(decoded.id).select('_id isVerified accountStatus');
+            const user = await User.findById(decoded.id).select('_id isVerified accountStatus passwordChangedAt');
             if (!user) return next(new Error('User identity not found in registry'));
+            if (require('../middleware/auth').isStaleToken(decoded, user)) return next(new Error('Session expired'));
             if (!user.isVerified) return next(new Error('Identity verification required'));
             if (user.accountStatus === 'pending_deletion') {
                 return next(new Error('Account is pending deletion'));
@@ -799,7 +800,7 @@ module.exports = function attachSurvivalSocket(io) {
         socket.readySent = new Set();
 
         socket.on('survival:joinQueue', async (data) => {
-            const domain = data?.domain || 'cs';
+            const domain = ['cs', 'aptitude', 'gk', 'ece', 'me', 'ce', 'upsc'].includes(data?.domain) ? data.domain : 'cs';
             const queueKey = REDIS_QUEUE_PREFIX + domain;
 
             const queueData = await redis.lrange(queueKey, 0, -1);

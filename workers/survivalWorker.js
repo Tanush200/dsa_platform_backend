@@ -1,3 +1,4 @@
+const logger = require('../utils/logger');
 const { getJson } = require('../services/redis');
 const SurvivalDuel = require('../models/SurvivalDuel');
 const DuelProfile = require('../models/DuelProfile');
@@ -191,12 +192,12 @@ async function saveMatchResult({ winnerId, duelId, players: jobPlayers, domain =
       }
     }
   } catch (err) {
-    console.error('[Survival Worker] Save Match error:', err);
+    logger.error({ err }, '[Survival Worker] Save Match error');
     throw err;
   }
 }
 
-console.log('Survival Worker started successfully (in-memory mode)');
+logger.info('Survival Worker started successfully (in-memory mode)');
 
 module.exports = {
   handleQuestionTimeout,

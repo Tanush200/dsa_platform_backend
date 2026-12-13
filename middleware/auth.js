@@ -1,6 +1,19 @@
+const logger = require('../utils/logger');
 const jwt = require('jsonwebtoken');
 const User = require('../models/User');
 const { getJson, setJson, del } = require('../services/redis');
+
+/** Verifies a login token. Socket tickets are not login tokens. */
+function verifySessionToken(token) {
+  const decoded = jwt.verify(token, process.env.JWT_SECRET, { algorithms: ['HS256'] });
+  if (decoded.type) throw new Error('Not a session token');
+  return decoded;
+}
+
+/** True when the token was issued before the last password change. */
+const isStaleToken = (decoded, user) =>
+  Boolean(user?.passwordChangedAt) &&
+  decoded.iat < Math.floor(new Date(user.passwordChangedAt).getTime() / 1000);
 
 async function auth(req, res, next) {
   const token = req.header('Authorization')?.split(' ')[1];
@@ -10,14 +23,14 @@ async function auth(req, res, next) {
   }
 
   try {
-    const decoded = jwt.verify(token, process.env.JWT_SECRET, { algorithms: ['HS256'] });
+    const decoded = verifySessionToken(token);
 
     const cacheKey = `user:session:${decoded.id}`;
     let user = await getJson(cacheKey);
 
     if (!user) {
       user = await User.findById(decoded.id)
-        .select('_id email role username isVerified accountStatus deletionScheduledFor')
+        .select('_id email role username isVerified accountStatus deletionScheduledFor passwordChangedAt')
         .lean();
 
       if (user) {
@@ -27,6 +40,10 @@ async function auth(req, res, next) {
 
     if (!user) {
       return res.status(401).json({ message: 'Identity invalid or profile deleted.' });
+    }
+
+    if (isStaleToken(decoded, user)) {
+      return res.status(401).json({ message: 'Core session expired. Re-authenticate.' });
     }
 
     if (user.accountStatus === 'pending_deletion') {
@@ -50,7 +67,7 @@ async function auth(req, res, next) {
     if (error.name === 'TokenExpiredError') {
       return res.status(401).json({ message: 'Core session expired. Re-authenticate.' });
     }
-    console.error('Auth Middleware Error:', error);
+    logger.error({ err: error }, 'Auth Middleware Error');
     res.status(401).json({ message: 'Invalid identity token.' });
   }
 }
@@ -66,4 +83,4 @@ async function adminMiddleware(req, res, next) {
   }
 }
 
-module.exports = { auth, admin: adminMiddleware };
+module.exports = { auth, admin: adminMiddleware, verifySessionToken, isStaleToken };

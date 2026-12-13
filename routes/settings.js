@@ -1,3 +1,4 @@
+const logger = require('../utils/logger');
 const express = require('express');
 const router = express.Router();
 const Settings = require('../models/Settings');
@@ -9,7 +10,7 @@ router.get('/pattern-order', auth, async (req, res) => {
     const setting = await Settings.findOne({ key: 'patternOrder' });
     res.json(setting ? setting.value : []);
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    (res.err = error, res.status(500).json({ error: 'Server error' }));
   }
 });
 
@@ -27,8 +28,8 @@ router.put('/pattern-order', [auth, admin], async (req, res) => {
     );
     res.json({ message: 'Pattern order saved' });
   } catch (error) {
-    console.error('Settings PUT error:', error.message);
-    res.status(500).json({ error: error.message });
+    logger.error({ err: error }, 'Settings PUT error');
+    (res.err = error, res.status(500).json({ error: 'Server error' }));
   }
 });
 

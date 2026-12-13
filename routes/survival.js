@@ -1,3 +1,4 @@
+const logger = require('../utils/logger');
 const express = require('express');
 const router = express.Router();
 const { auth, admin } = require('../middleware/auth');
@@ -44,7 +45,7 @@ router.get('/questions', [auth, verifyGate, setCache(600)], async (req, res) => 
             hasMore: total > skip + questions.length
         });
     } catch (err) {
-        console.error(err);
+        logger.error({ err }, 'survival error');
         return res.status(500).json({ message: 'Server error' });
     }
 });
@@ -72,7 +73,7 @@ router.post('/questions', [auth, verifyGate, admin], async (req, res) => {
         await question.save();
         res.status(201).json(question);
     } catch (err) {
-        console.error(err);
+        logger.error({ err }, 'survival error');
         return res.status(500).json({ message: 'Server error' });
     }
 });
@@ -86,7 +87,7 @@ router.patch('/questions/:id/toggle', [auth, verifyGate, admin], async (req, res
         await question.save();
         res.json({ message: `Question ${question.active ? 'activated' : 'deactivated'}`, question });
     } catch (err) {
-        console.error(err);
+        logger.error({ err }, 'survival error');
         return res.status(500).json({ message: 'Server error' });
     }
 });
@@ -102,7 +103,7 @@ router.get('/history', [auth, verifyGate, noCache], async (req, res) => {
             .lean();
         res.json(duels);
     } catch (err) {
-        console.error(err);
+        logger.error({ err }, 'survival error');
         return res.status(500).json({ message: 'Server error' });
     }
 });
@@ -121,7 +122,7 @@ router.get('/duel/:id', auth, verifyGate, async (req, res) => {
         }
         res.json(duel);
     } catch (err) {
-        console.error(err);
+        logger.error({ err }, 'survival error');
         return res.status(500).json({ message: 'Server error' });
     }
 });
@@ -183,7 +184,7 @@ router.get('/leaderboard', [auth, setCache(300)], async (req, res) => {
             hasMore: total > skip + top.length
         });
     } catch (err) {
-        console.error(err);
+        logger.error({ err }, 'survival error');
         return res.status(500).json({ message: 'Server error' });
     }
 });
@@ -213,7 +214,7 @@ router.get('/my-profile', [auth, verifyGate, noCache], async (req, res) => {
 
         res.json(profile);
     } catch (err) {
-        console.error(err);
+        logger.error({ err }, 'survival error');
         return res.status(500).json({ message: 'Server error' });
     }
 });

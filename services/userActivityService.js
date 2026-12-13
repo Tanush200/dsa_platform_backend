@@ -1,3 +1,4 @@
+const logger = require('../utils/logger');
 const User = require('../models/User');
 const Clan = require('../models/Clan');
 const { del } = require('./redis');
@@ -30,7 +31,7 @@ async function recordSolve(userId, count = 1, points = 0) {
                     clan.level = newLevel;
                 }
 
-                await clan.save().catch(e => console.error("Error saving divisional growth:", e));
+                await clan.save().catch(e => logger.error({ err: e }, 'Error saving divisional growth'));
                 await del('clan:leaderboard').catch(() => { });
 
                 if (global.io) {
@@ -100,7 +101,7 @@ async function recordSolve(userId, count = 1, points = 0) {
 
         return user;
     } catch (err) {
-        console.error("Error in recordSolve service:", err);
+        logger.error({ err }, 'Error in recordSolve service');
         return null;
     }
 }

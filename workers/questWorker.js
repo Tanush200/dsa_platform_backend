@@ -1,3 +1,4 @@
+const logger = require('../utils/logger');
 const DailyQuest = require('../models/DailyQuest');
 const QuestSubmission = require('../models/QuestSubmission');
 const QuestLeaderboard = require('../models/QuestLeaderboard');
@@ -13,12 +14,12 @@ async function processEndedQuests() {
     });
 
     for (const quest of endedQuests) {
-      console.log(`[Quest Worker] Processing leaderboard for Quest: ${quest.title} (${quest._id})`);
+      logger.info(`[Quest Worker] Processing leaderboard for Quest: ${quest.title} (${quest._id})`);
 
       const submissions = await QuestSubmission.find({ questId: quest._id }).populate('userId', 'username');
 
       if (submissions.length === 0) {
-        console.log(`[Quest Worker] No submissions for quest ${quest._id}. Marking as completed.`);
+        logger.info(`[Quest Worker] No submissions for quest ${quest._id}. Marking as completed.`);
         quest.status = 'Completed';
         await quest.save();
         continue;
@@ -83,23 +84,23 @@ async function processEndedQuests() {
           rankings,
           calculatedAt: new Date(),
         },
-        { upsert: true, new: true }
+        { upsert: true, returnDocument: 'after' }
       );
 
       quest.status = 'Completed';
       await quest.save();
 
-      console.log(`[Quest Worker] Completed leaderboard for Quest: ${quest.title}`);
+      logger.info(`[Quest Worker] Completed leaderboard for Quest: ${quest.title}`);
     }
   } catch (err) {
-    console.error('[Quest Worker] Error processing quests:', err);
+    logger.error({ err }, '[Quest Worker] Error processing quests');
   }
 }
 
 setInterval(() => {
-  processEndedQuests().catch(console.error);
+  processEndedQuests().catch((err) => logger.error({ err }, 'questWorker error'));
 }, 10 * 60 * 1000).unref();
 
-console.log('[Quest Worker] Periodic quest check scheduled every 10 minutes (in-memory timer)');
+logger.info('[Quest Worker] Periodic quest check scheduled every 10 minutes (in-memory timer)');
 
 module.exports = { processEndedQuests };

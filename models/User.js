@@ -28,6 +28,16 @@ const UserSchema = new mongoose.Schema({
     type: String,
     default: null
   },
+  verificationExpires: {
+    type: Date
+  },
+  verificationSentAt: {
+    type: Date
+  },
+  pendingReferralCode: {
+    type: String,
+    default: null
+  },
   resetPasswordToken: {
     type: String,
     default: null
@@ -39,6 +49,10 @@ const UserSchema = new mongoose.Schema({
   password: {
     type: String,
     required: false
+  },
+  passwordChangedAt: {
+    type: Date,
+    default: null
   },
   nickname: {
     type: String,
@@ -214,6 +228,20 @@ const UserSchema = new mongoose.Schema({
 }, { timestamps: true });
 
 UserSchema.index({ 'fcmTokens.token': 1 });
+
+UserSchema.set('toJSON', {
+  transform: (doc, ret) => {
+    delete ret.password;
+    delete ret.resetPasswordToken;
+    delete ret.resetPasswordExpires;
+    delete ret.verificationToken;
+    delete ret.verificationExpires;
+    delete ret.verificationSentAt;
+    delete ret.pendingReferralCode;
+    delete ret.fcmTokens;
+    return ret;
+  },
+});
 
 UserSchema.pre('save', async function () {
   if (this.nickname === null || this.nickname === '') {

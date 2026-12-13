@@ -57,12 +57,12 @@ async function processReferral(referredUser, code) {
     User.findByIdAndUpdate(
       referredUser._id,
       { $set: { referredBy: referrer._id }, $inc: { tokens: REFERRAL_REWARD } },
-      { new: true }
+      { returnDocument: 'after' }
     ),
     User.findByIdAndUpdate(
       referrer._id,
       { $inc: { tokens: REFERRAL_REWARD, referralCount: 1 } },
-      { new: true }
+      { returnDocument: 'after' }
     ),
   ]);
 

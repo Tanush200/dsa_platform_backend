@@ -1,12 +1,13 @@
+const logger = require('../utils/logger');
 const Clan = require('../models/Clan');
 
 async function resetWeeklyPoints() {
-  console.log('[Clan Reset Worker] Initiating Weekly Morale Reset...');
+  logger.info('[Clan Reset Worker] Initiating Weekly Morale Reset...');
   try {
     const result = await Clan.updateMany({}, { $set: { weeklyPoints: 0 } });
-    console.log(`[Clan Reset Worker] Reset complete. ${result.modifiedCount} divisions synchronized.`);
+    logger.info(`[Clan Reset Worker] Reset complete. ${result.modifiedCount} divisions synchronized.`);
   } catch (err) {
-    console.error('[Clan Reset Worker] Reset failed:', err);
+    logger.error({ err }, '[Clan Reset Worker] Reset failed');
   }
 }
 
@@ -29,6 +30,6 @@ function scheduleNextReset() {
 }
 
 scheduleNextReset();
-console.log('[Clan Reset Worker] Weekly reset scheduled for Monday 00:00 (in-memory timer)');
+logger.info('[Clan Reset Worker] Weekly reset scheduled for Monday 00:00 (in-memory timer)');
 
 module.exports = { resetWeeklyPoints };

@@ -1,3 +1,4 @@
+const logger = require('../utils/logger');
 const QuizSession = require('../models/QuizSession');
 const QuizEntry = require('../models/QuizEntry');
 const TokenTransaction = require('../models/TokenTransaction');
@@ -51,6 +52,12 @@ async function ensureDefaultGkNotes() {
   }
 }
 
+/** Only sessions within a few days of now may be created on demand. */
+function isNearbySessionKey(key) {
+  const match = /^(\d{4}-\d{2}-\d{2})_(morning|evening)$/.exec(String(key));
+  return Boolean(match) && Math.abs(Date.parse(match[1]) - Date.now()) < 3 * 24 * 60 * 60 * 1000;
+}
+
 /**
  * Find or create a QuizSession for a dateStr + slot, ensuring 15 GS questions are loaded
  * (admin-configured questions always stay intact; default GS bank fills only if empty).
@@ -102,7 +109,7 @@ async function syncSessionRanksAndRewards(session, allowRewardDistribution = fal
       const updatedUser = await User.findByIdAndUpdate(
         entry.userId,
         { $inc: { tokens: eligibleReward } },
-        { new: true }
+        { returnDocument: 'after' }
       );
       if (updatedUser) {
         await TokenTransaction.create({
@@ -135,12 +142,14 @@ async function syncSessionRanksAndRewards(session, allowRewardDistribution = fal
 async function finalizeSessionResults(sessionKey) {
   const session = await QuizSession.findOne({ sessionKey });
   if (!session) return null;
+  // Rewards are one-shot: finalizing early would rank and pay an unfinished quiz.
+  if (new Date() < session.resultAt) return session;
 
   if (!session.resultsFinalized || !session.rewardsDistributed) {
     const locked = await QuizSession.findOneAndUpdate(
       { _id: session._id, rewardsDistributed: false },
       { $set: { resultsFinalized: true, rewardsDistributed: true } },
-      { new: true }
+      { returnDocument: 'after' }
     );
     if (locked) {
       await syncSessionRanksAndRewards(locked, true);
@@ -271,7 +280,7 @@ exports.getDashboard = async (req, res) => {
       prizeTable: PRIZE_TABLE,
     });
   } catch (err) {
-    console.error('getDashboard error:', err);
+    logger.error({ err }, 'getDashboard error');
     res.status(500).json({ message: 'Failed to load quiz dashboard' });
   }
 };
@@ -292,6 +301,9 @@ exports.joinSession = async (req, res) => {
       return res.status(400).json({ message: 'Invalid session key' });
     }
 
+    if (!isNearbySessionKey(targetKey)) {
+      return res.status(400).json({ message: 'Invalid session key' });
+    }
     const session = await ensureSessionDoc(dateStr, slot);
 
     if (now >= session.endTime) {
@@ -357,7 +369,7 @@ exports.joinSession = async (req, res) => {
       const updatedUser = await User.findOneAndUpdate(
         { _id: user._id, tokens: { $gte: fee } },
         { $inc: { tokens: -fee } },
-        { new: true }
+        { returnDocument: 'after' }
       );
       if (!updatedUser) {
         return res.status(400).json({
@@ -399,7 +411,7 @@ exports.joinSession = async (req, res) => {
           status: 'completed',
           sessionKey: session.sessionKey,
         }).catch((txErr) => {
-          console.error('quiz_entry TokenTransaction warning:', txErr.message);
+          logger.error({ err: txErr }, 'quiz_entry TokenTransaction warning');
         });
       }
     } catch (entryErr) {
@@ -424,7 +436,7 @@ exports.joinSession = async (req, res) => {
       session: sanitizeSessionForUser(session),
     });
   } catch (err) {
-    console.error('joinSession error:', err);
+    logger.error({ err }, 'joinSession error');
     res.status(500).json({ message: 'Failed to join quiz session' });
   }
 };
@@ -435,7 +447,7 @@ exports.getLobbyStatus = async (req, res) => {
     const { sessionKey } = req.params;
     const [dateStr, slot] = String(sessionKey || '').split('_');
     const session =
-      dateStr && (slot === 'morning' || slot === 'evening')
+      isNearbySessionKey(sessionKey)
         ? await ensureSessionDoc(dateStr, slot)
         : await QuizSession.findOne({ sessionKey });
     if (!session) return res.status(404).json({ message: 'Session not found' });
@@ -554,7 +566,7 @@ exports.getSessionQuestions = async (req, res) => {
       questions: sanitizedQuestions,
     });
   } catch (err) {
-    console.error('getSessionQuestions error:', err);
+    logger.error({ err }, 'getSessionQuestions error');
     res.status(500).json({ message: 'Failed to load quiz questions' });
   }
 };
@@ -575,7 +587,7 @@ exports.recordCheatStrike = async (req, res) => {
     const entry = await QuizEntry.findOneAndUpdate(
       { sessionKey, userId: req.user._id, disqualified: false, submittedAt: null },
       { $inc: { cheatWarnings: 1 } },
-      { new: true }
+      { returnDocument: 'after' }
     );
 
     if (!entry) {
@@ -614,7 +626,7 @@ exports.recordCheatStrike = async (req, res) => {
       message: `Anti-cheat Warning ${entry.cheatWarnings}/3: Do not switch apps or leave the quiz screen.`,
     });
   } catch (err) {
-    console.error('recordCheatStrike error:', err);
+    logger.error({ err }, 'recordCheatStrike error');
     res.status(500).json({ message: 'Failed to record anti-cheat event' });
   }
 };
@@ -766,7 +778,7 @@ exports.submitQuiz = async (req, res) => {
       serverTime: now.toISOString(),
     });
   } catch (err) {
-    console.error('submitQuiz error:', err);
+    logger.error({ err }, 'submitQuiz error');
     res.status(500).json({ message: 'Failed to submit quiz answers' });
   }
 };
@@ -872,7 +884,7 @@ exports.getSessionResults = async (req, res) => {
       })),
     });
   } catch (err) {
-    console.error('getSessionResults error:', err);
+    logger.error({ err }, 'getSessionResults error');
     res.status(500).json({ message: 'Failed to load session results' });
   }
 };
@@ -954,7 +966,7 @@ exports.getLatestLeaderboard = async (req, res) => {
       pagination: buildPaginationMeta(totalValid, page, limit),
     });
   } catch (err) {
-    console.error('getLatestLeaderboard error:', err);
+    logger.error({ err }, 'getLatestLeaderboard error');
     res.status(500).json({ message: 'Failed to load leaderboard' });
   }
 };
@@ -1093,7 +1105,7 @@ exports.adminUpsertSession = async (req, res) => {
           createdBy: req.user._id,
         },
       },
-      { upsert: true, new: true }
+      { upsert: true, returnDocument: 'after' }
     );
 
     res.json({
@@ -1101,7 +1113,7 @@ exports.adminUpsertSession = async (req, res) => {
       session,
     });
   } catch (err) {
-    console.error('adminUpsertSession error:', err);
+    logger.error({ err }, 'adminUpsertSession error');
     res.status(500).json({ message: 'Failed to save scheduled GS session' });
   }
 };
@@ -1111,6 +1123,9 @@ exports.adminFinalizeSession = async (req, res) => {
     const { sessionKey } = req.params;
     const session = await finalizeSessionResults(sessionKey);
     if (!session) return res.status(404).json({ message: 'Session not found' });
+    if (!session.resultsFinalized) {
+      return res.status(400).json({ message: 'Results cannot be finalized before the result time.' });
+    }
     res.json({ message: 'Results finalized and rewards distributed.', session });
   } catch (err) {
     res.status(500).json({ message: 'Failed to finalize session' });
@@ -1169,7 +1184,7 @@ exports.adminSendNotification = async (req, res) => {
       ...result,
     });
   } catch (err) {
-    console.error('adminSendNotification error:', err.message);
+    logger.error({ err }, 'adminSendNotification error');
     res.status(500).json({ message: 'Failed to dispatch FCM notification.' });
   }
 };

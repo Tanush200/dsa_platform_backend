@@ -1,3 +1,4 @@
+const logger = require('../utils/logger');
 const activeTimers = new Map();
 
 function scheduleTimer(jobId, fn, delay) {
@@ -9,7 +10,7 @@ function scheduleTimer(jobId, fn, delay) {
     try {
       await fn();
     } catch (err) {
-      console.error(`[Survival Queue] Timer ${jobId} failed:`, err);
+      logger.error({ err }, `[Survival Queue] Timer ${jobId} failed`);
     }
   }, delay);
   activeTimers.set(jobId, handle);
@@ -56,7 +57,7 @@ async function addEndMatchJob(data) {
       const { saveMatchResult } = require('../workers/survivalWorker');
       await runWithRetry(() => saveMatchResult(data), 3, 1000);
     } catch (err) {
-      console.error('[Survival Queue] Save Match failed after retries:', err);
+      logger.error({ err }, '[Survival Queue] Save Match failed after retries');
     }
   });
 }

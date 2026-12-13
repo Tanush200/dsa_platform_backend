@@ -9,6 +9,7 @@ const mongoose = require('mongoose');
 const Progress = require('../models/Progress');
 const { auth } = require('../middleware/auth');
 const User = require('../models/User');
+const Problem = require('../models/Problem');
 const { recordSolve } = require('../services/userActivityService');
 
 const ALLOWED_STATUSES = new Set(['Todo', 'Review', 'Solved']);
@@ -19,7 +20,7 @@ router.get('/', auth, async (req, res) => {
     const progressList = await Progress.find({ userId: req.user.id });
     res.json(progressList);
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    (res.err = error, res.status(500).json({ error: 'Server error' }));
   }
 });
 
@@ -34,6 +35,9 @@ router.post('/', auth, async (req, res) => {
     }
     if (difficultyRating !== undefined && !ALLOWED_RATINGS.has(difficultyRating)) {
       return res.status(400).json({ message: 'Invalid difficulty rating' });
+    }
+    if (!(await Problem.exists({ _id: problemId }))) {
+      return res.status(404).json({ message: 'Problem not found' });
     }
     const cleanNotes = notes !== undefined ? String(notes).slice(0, 5000) : undefined;
 
@@ -87,7 +91,7 @@ router.post('/', auth, async (req, res) => {
 
     res.json(progress);
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    (res.err = error, res.status(500).json({ error: 'Server error' }));
   }
 });
 

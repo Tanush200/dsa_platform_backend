@@ -1,3 +1,4 @@
+const logger = require('../utils/logger');
 const QuizSession = require('../models/QuizSession');
 const QuizEntry = require('../models/QuizEntry');
 const { finalizeSessionResults, ensureSessionDoc } = require('../controllers/quizController');
@@ -22,7 +23,7 @@ async function checkLobbyPushNotifications() {
         startTime: { $gt: now },
       },
       { $set: { lobbyPushSent: true } },
-      { new: true }
+      { returnDocument: 'after' }
     );
 
     if (!claimed) return;
@@ -37,9 +38,9 @@ async function checkLobbyPushNotifications() {
         type: 'lobby_open',
       },
     });
-    console.log(`[Quiz Worker] Lobby push for ${sessionKey}:`, res);
+    logger.info({ result: res }, `[Quiz Worker] Lobby push for ${sessionKey}`);
   } catch (err) {
-    console.error('[Quiz Worker] Lobby push error:', err.message);
+    logger.error({ err }, '[Quiz Worker] Lobby push error');
   }
 }
 
@@ -57,7 +58,7 @@ async function checkPendingQuizResults() {
       const claimedPush = await QuizSession.findOneAndUpdate(
         { sessionKey: s.sessionKey, resultPushSent: { $ne: true } },
         { $set: { resultPushSent: true } },
-        { new: true }
+        { returnDocument: 'after' }
       );
       if (claimedPush) {
         const entries = await QuizEntry.find({ sessionKey: s.sessionKey })
@@ -80,15 +81,15 @@ async function checkPendingQuizResults() {
       }
     }
   } catch (err) {
-    console.error('[Quiz Worker] Finalize check error:', err);
+    logger.error({ err }, '[Quiz Worker] Finalize check error');
   }
 }
 
 setInterval(() => {
-  checkLobbyPushNotifications().catch(console.error);
-  checkPendingQuizResults().catch(console.error);
+  checkLobbyPushNotifications().catch((err) => logger.error({ err }, 'quizWorker error'));
+  checkPendingQuizResults().catch((err) => logger.error({ err }, 'quizWorker error'));
 }, 30 * 1000).unref();
 
-console.log('[Quiz Worker] Scheduled GS session finalizer & FCM lobby alerts active (30s interval)');
+logger.info('[Quiz Worker] Scheduled GS session finalizer & FCM lobby alerts active (30s interval)');
 
 module.exports = { checkPendingQuizResults, checkLobbyPushNotifications };

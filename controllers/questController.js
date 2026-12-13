@@ -1,3 +1,4 @@
+const logger = require('../utils/logger');
 const DailyQuest = require('../models/DailyQuest');
 const QuestSubmission = require('../models/QuestSubmission');
 const QuestLeaderboard = require('../models/QuestLeaderboard');
@@ -12,28 +13,31 @@ exports.getQuests = async (req, res) => {
 
         res.status(200).json({ status: 'success', data: quests });
     } catch (err) {
-        res.status(500).json({ status: 'error', message: err.message });
+        (res.err = err, res.status(500).json({ status: 'error', message: 'Server error' }));
     }
 };
 
 exports.getQuestById = async (req, res) => {
     try {
         const quest = await DailyQuest.findById(req.params.id)
-            .populate('questions', '-correctAnswer -active -createdAt -updatedAt'); // Hide sensitive fields
+            .populate('questions', '-correctAnswer -explanation -active -createdAt -updatedAt'); // Hide sensitive fields
 
         if (!quest) return res.status(404).json({ status: 'fail', message: 'Quest not found' });
 
         const submission = await QuestSubmission.findOne({ questId: quest._id, userId: req.user._id });
 
+        const data = quest.toObject();
+        if (req.user.role !== 'admin' && new Date() < quest.startTime) data.questions = [];
+
         res.status(200).json({
             status: 'success',
             data: {
-                quest,
+                quest: data,
                 hasSubmitted: !!submission
             }
         });
     } catch (err) {
-        res.status(500).json({ status: 'error', message: err.message });
+        (res.err = err, res.status(500).json({ status: 'error', message: 'Server error' }));
     }
 };
 
@@ -61,6 +65,18 @@ exports.submitQuest = async (req, res) => {
         if (existingSubmission) {
             return res.status(400).json({ status: 'fail', message: 'You have already submitted this quest' });
         }
+        // Scoring walks this list, so a repeated or foreign question must never get in.
+        const allowed = new Set(quest.questions.map(String));
+        const cleanAnswers = [];
+        for (const a of answers) {
+            if (!allowed.delete(String(a?.questionId))) continue;
+            cleanAnswers.push({
+                questionId: a.questionId,
+                selectedOption: Number.isInteger(a.selectedOption) ? a.selectedOption : undefined,
+                timeTaken: Math.max(0, Number(a.timeTaken) || 0)
+            });
+        }
+
         const totalTimeTaken = Math.min(
             Math.max(0, answers.reduce((acc, curr) => acc + Math.max(0, Number(curr?.timeTaken) || 0), 0)),
             (quest.durationMinutes || 30) * 60 * 1000
@@ -70,7 +86,7 @@ exports.submitQuest = async (req, res) => {
             const submission = await QuestSubmission.create({
                 questId,
                 userId,
-                answers,
+                answers: cleanAnswers,
                 totalTimeTaken,
                 submittedAt: now
             });
@@ -82,7 +98,7 @@ exports.submitQuest = async (req, res) => {
             });
         } catch (err) {
             if (err.code === 11000) {
-                console.log('[Submit] Caught Duplicate Key race condition');
+                logger.info('[Submit] Caught Duplicate Key race condition');
                 return res.status(200).json({
                     status: 'success',
                     message: 'Quest already submitted.',
@@ -92,8 +108,8 @@ exports.submitQuest = async (req, res) => {
             throw err;
         }
     } catch (err) {
-        console.error(err);
-        res.status(500).json({ status: 'error', message: err.message });
+        logger.error({ err }, 'questController error');
+        (res.err = err, res.status(500).json({ status: 'error', message: 'Server error' }));
     }
 };
 
@@ -112,7 +128,7 @@ exports.getLeaderboard = async (req, res) => {
 
         res.status(200).json({ status: 'success', data: leaderboard });
     } catch (err) {
-        res.status(500).json({ status: 'error', message: err.message });
+        (res.err = err, res.status(500).json({ status: 'error', message: 'Server error' }));
     }
 };
 
@@ -133,7 +149,7 @@ exports.createQuest = async (req, res) => {
 
         res.status(201).json({ status: 'success', data: quest });
     } catch (err) {
-        res.status(500).json({ status: 'error', message: err.message });
+        (res.err = err, res.status(500).json({ status: 'error', message: 'Server error' }));
     }
 };
 
@@ -164,7 +180,7 @@ exports.getUserQuestStats = async (req, res) => {
             }
         });
     } catch (err) {
-        res.status(500).json({ status: 'error', message: err.message });
+        (res.err = err, res.status(500).json({ status: 'error', message: 'Server error' }));
     }
 };
 
@@ -182,7 +198,7 @@ exports.deleteQuest = async (req, res) => {
         await DailyQuest.findByIdAndDelete(req.params.id);
         res.status(200).json({ status: 'success', message: 'Quest deleted successfully' });
     } catch (err) {
-        res.status(500).json({ status: 'error', message: err.message });
+        (res.err = err, res.status(500).json({ status: 'error', message: 'Server error' }));
     }
 };
 
@@ -201,7 +217,7 @@ exports.forceCalculateLeaderboard = async (req, res) => {
 
         res.status(200).json({ status: 'success', message: 'Leaderboard calculated successfully' });
     } catch (err) {
-        res.status(500).json({ status: 'error', message: err.message });
+        (res.err = err, res.status(500).json({ status: 'error', message: 'Server error' }));
     }
 };
 
@@ -269,7 +285,7 @@ async function processQuest(quest) {
     await QuestLeaderboard.findOneAndUpdate(
         { questId: quest._id },
         { rankings, calculatedAt: new Date() },
-        { upsert: true, new: true }
+        { upsert: true, returnDocument: 'after' }
     );
 
     quest.status = 'Completed';
@@ -285,6 +301,6 @@ exports.getAdminSubmissions = async (req, res) => {
 
         res.status(200).json({ status: 'success', data: submissions });
     } catch (err) {
-        res.status(500).json({ status: 'error', message: err.message });
+        (res.err = err, res.status(500).json({ status: 'error', message: 'Server error' }));
     }
 };
